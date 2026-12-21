@@ -295,13 +295,13 @@ impl UpdateState {
                         ui.add_space(6.0);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Update now").clicked() {
+                        if theme::hand(ui.button("Update now")).clicked() {
                             action = Some(UpdateAction::Update);
                         }
-                        if ui.button("Remind me later").clicked() {
+                        if theme::hand(ui.button("Remind me later")).clicked() {
                             action = Some(UpdateAction::Remind);
                         }
-                        if ui.button("Skip this version").clicked() {
+                        if theme::hand(ui.button("Skip this version")).clicked() {
                             action = Some(UpdateAction::Skip);
                         }
                     });
@@ -594,7 +594,7 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 let labels: Vec<&'static str> = self.tools.iter().map(|t| t.label()).collect();
                 for (i, label) in labels.iter().enumerate() {
-                    if ui.selectable_label(self.active == i, *label).clicked() {
+                    if theme::hand(ui.selectable_label(self.active == i, *label)).clicked() {
                         self.active = i;
                     }
                 }

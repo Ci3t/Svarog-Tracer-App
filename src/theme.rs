@@ -110,6 +110,40 @@ pub fn tint(c: egui::Color32, alpha: u8) -> egui::Color32 {
     )
 }
 
+/// Pointing-hand cursor for every clickable response (buttons, cards, rows,
+/// tabs, chips, links). One helper so nothing is missed.
+pub fn hand(resp: egui::Response) -> egui::Response {
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Hover highlight window: lift/tint ease over this many milliseconds.
+pub const HOVER_MS: f32 = 130.0;
+
+/// Per-widget hover animation state (0 = idle, 1 = fully hovered).
+pub struct HoverAnim {
+    pub t: f32,
+    pub last: std::time::Instant,
+}
+
+impl HoverAnim {
+    pub fn new(now: std::time::Instant) -> Self {
+        Self { t: 0.0, last: now }
+    }
+}
+
+/// Step a hover animation toward `hovered`; returns the eased 0..=1 value.
+/// Callers request repaints while the value is mid-transition.
+pub fn step_hover(h: &mut HoverAnim, hovered: bool, now: std::time::Instant) -> f32 {
+    let dt = now.duration_since(h.last).as_secs_f32() * 1000.0;
+    h.last = now;
+    let target = if hovered { 1.0 } else { 0.0 };
+    let delta = (target - h.t).clamp(-1.0, 1.0);
+    let step = (dt / HOVER_MS).clamp(0.0, 1.0);
+    h.t += delta.signum() * step.min(delta.abs());
+    h.t = h.t.clamp(0.0, 1.0);
+    ease_out(h.t)
+}
+
 // ------------------------------------------------------- banner cards
 /// Current-banner card: uniform size (task 4), text left, image box right.
 pub const BANNER_CARD_W: f32 = 260.0;

@@ -308,6 +308,9 @@ pub struct WarpTool {
     anim_start: Option<std::time::Instant>,
     /// Precomputed chart pixel geometry; rebuilt only on rect/data change.
     chart_cache: chart::Cache,
+    /// Per-widget hover highlight animation (key -> state), eased over
+    /// `theme::HOVER_MS`; repaints only while a transition is in flight.
+    hover_anims: HashMap<String, theme::HoverAnim>,
     /// Cached strategy chip widths/height per step signature.
     strategy_measure: Option<(String, Vec<f32>, f32)>,
     /// Saved banner lists per game (disk-backed; seeded from the static TS
@@ -394,6 +397,7 @@ impl WarpTool {
             img_resolving: HashSet::new(),
             anim_start: None,
             chart_cache: chart::Cache::new(),
+            hover_anims: HashMap::new(),
             strategy_measure: None,
         banner_lists: HashMap::new(),
         resolved: ResolvedStore::load(),
@@ -440,6 +444,22 @@ impl WarpTool {
         self.anim_start
             .map(|t| t.elapsed().as_secs_f32() * 1000.0)
             .unwrap_or(f32::MAX)
+    }
+
+    /// Eased 0..=1 hover highlight for widget `key`; repaints while the
+    /// transition is in flight so idle frames stay free.
+    fn hover_t(&mut self, ui: &egui::Ui, key: &str, hovered: bool) -> f32 {
+        let now = std::time::Instant::now();
+        let entry = self
+            .hover_anims
+            .entry(key.to_owned())
+            .or_insert_with(|| theme::HoverAnim::new(now));
+        let t = theme::step_hover(entry, hovered, now);
+        if entry.t > 0.0 && entry.t < 1.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        t
     }
 
     /// True while any entry animation is still running; the frame loop only
@@ -937,7 +957,7 @@ impl WarpTool {
             .unwrap_or_default();
         ui.horizontal(|ui| {
             for (option, label) in BannerFilter::ALL {
-                let resp = ui.selectable_label(filter == option, label);
+                let resp = theme::hand(ui.selectable_label(filter == option, label));
                 if resp.clicked() {
                     self.banner_filter.insert(self.selected_game, option);
                 }
@@ -969,39 +989,44 @@ impl WarpTool {
             egui::vec2(theme::BANNER_CARD_W, theme::BANNER_CARD_H),
             egui::Sense::click(),
         );
+        let response = theme::hand(response);
         let key = banners::cache_key(&entry.id);
         let selected = self.banner_id == entry.id;
         let hovered = response.hovered();
         let fade = theme::fade_progress(self.anim_elapsed_ms(), index);
-        let lift = if hovered { theme::LIFT } else { 0.0 };
+        let ht = self.hover_t(ui, &format!("card:{key}"), hovered);
+        let lift = theme::LIFT * ht;
         let r = egui::Rect::from_min_max(
             rect.min - egui::vec2(0.0, lift),
             rect.max - egui::vec2(0.0, lift),
         );
         let painter = ui.painter();
         let radius = egui::CornerRadius::same(theme::R_CARD);
-        if (hovered || selected) && fade > 0.5 {
+        if selected || ht > 0.0 {
             // Soft glow behind the card, hover/selection only.
-            painter.rect_filled(
-                r.expand(3.0),
-                egui::CornerRadius::same(theme::R_CARD + 3),
-                theme::tint(theme::ACCENT, if selected { 70 } else { 40 }),
-            );
+            let glow = if selected { 70 } else { (40.0 * ht) as u8 };
+            if glow > 0 && fade > 0.5 {
+                painter.rect_filled(
+                    r.expand(3.0),
+                    egui::CornerRadius::same(theme::R_CARD + 3),
+                    theme::tint(theme::ACCENT, glow),
+                );
+            }
         }
-        painter.rect_filled(
-            r,
-            radius,
-            theme::with_fade(
-                if hovered { theme::CARD_HOVER } else { theme::CARD },
-                fade,
-            ),
-        );
+        let fill = theme::CARD.lerp_to_gamma(theme::CARD_HOVER, ht);
+        painter.rect_filled(r, radius, theme::with_fade(fill, fade));
         painter.rect_stroke(
             r,
             radius,
             egui::Stroke::new(1.0, if selected { theme::ACCENT } else { theme::BORDER }),
             egui::epaint::StrokeKind::Middle,
         );
+        if selected {
+            // Small crimson "Selected" badge, bottom-right inside the border.
+            let dot = egui::pos2(r.max.x - 10.0, r.max.y - 10.0);
+            painter.circle_filled(dot, 4.0, theme::ACCENT);
+            painter.circle_stroke(dot, 4.0, egui::Stroke::new(1.5, theme::BG));
+        }
         let inner = r.shrink(theme::CARD_PAD);
         let text_w = inner.width() - theme::BANNER_IMG - 8.0;
         // Left: title (max 3 lines, ellipsis; full text on hover) over
@@ -1143,7 +1168,7 @@ impl WarpTool {
         )
         .corner_radius(egui::CornerRadius::same(theme::R_CHIP))
         .fill(theme::ACCENT);
-        if ui.add(button).clicked() {
+        if theme::hand(ui.add(button)).clicked() {
             let ctx = ui.ctx().clone();
             self.on_check_click(&ctx);
         }
@@ -1623,7 +1648,7 @@ impl WarpTool {
                 )
                 .fill(theme::ACCENT)
                 .stroke(egui::Stroke::new(1.0, theme::ACCENT));
-                if ui.add(btn).clicked() {
+                if theme::hand(ui.add(btn)).clicked() {
                     ui.ctx().copy_text(loaded.summary.clone());
                 }
             });
@@ -2005,7 +2030,7 @@ impl WarpTool {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(text, msg);
-                        if ui.small_button("\u{d7}").clicked() {
+                        if theme::hand(ui.small_button("\u{d7}")).clicked() {
                             dismissed = true;
                         }
                     });
@@ -2084,9 +2109,11 @@ impl Tool for WarpTool {
             .selected_text(self.selected_game.label())
             .show_ui(ui, |ui| {
                 for game in Game::ALL {
-                    if ui
-                        .selectable_label(self.selected_game == game, game.label())
-                        .clicked()
+                    if theme::hand(ui.selectable_label(
+                        self.selected_game == game,
+                        game.label(),
+                    ))
+                    .clicked()
                     {
                         self.set_game(game);
                     }
@@ -2095,7 +2122,7 @@ impl Tool for WarpTool {
         ui.add_space(6.0);
         ui.strong("Banner ID");
         let response = ui.text_edit_singleline(&mut self.banner_id);
-        if ui.button("Fetch").clicked() {
+        if theme::hand(ui.button("Fetch")).clicked() {
             let ctx = ui.ctx().clone();
             self.start_fetch(&ctx);
         }
@@ -2126,25 +2153,27 @@ impl Tool for WarpTool {
                 egui::vec2(ui.available_width(), 44.0),
                 egui::Sense::click(),
             );
+            let response = theme::hand(response);
             let hovered = response.hovered();
-            let lift = if hovered { theme::LIFT } else { 0.0 };
+            let ht = self.hover_t(ui, &format!("row:{}:{}", game.label(), id), hovered);
+            let lift = theme::LIFT * ht;
             let r = egui::Rect::from_min_max(
                 rect.min - egui::vec2(0.0, lift),
                 rect.max - egui::vec2(0.0, lift),
             );
             let painter = ui.painter();
             let radius = egui::CornerRadius::same(theme::R_CHIP);
-            if hovered {
+            if ht > 0.0 {
                 painter.rect_filled(
                     r.expand(2.0),
                     egui::CornerRadius::same(theme::R_CHIP + 2),
-                    theme::tint(theme::ACCENT, 30),
+                    theme::tint(theme::ACCENT, (30.0 * ht) as u8),
                 );
             }
             painter.rect_filled(
                 r,
                 radius,
-                if hovered { theme::CARD_HOVER } else { theme::CARD },
+                theme::CARD.lerp_to_gamma(theme::CARD_HOVER, ht),
             );
             painter.rect_stroke(
                 r,
@@ -2152,6 +2181,11 @@ impl Tool for WarpTool {
                 egui::Stroke::new(1.0, if selected_row { theme::ACCENT } else { theme::BORDER }),
                 egui::epaint::StrokeKind::Middle,
             );
+            if selected_row {
+                let dot = egui::pos2(r.max.x - 9.0, r.max.y - 9.0);
+                painter.circle_filled(dot, 3.5, theme::ACCENT);
+                painter.circle_stroke(dot, 3.5, egui::Stroke::new(1.5, theme::BG));
+            }
             let inner = r.shrink(6.0);
             let img = egui::Rect::from_min_max(
                 egui::pos2(inner.max.x - 32.0, inner.min.y),
@@ -2253,10 +2287,10 @@ impl Tool for WarpTool {
                             egui::RichText::new(format!("New banners detected: {}", toast.names))
                                 .color(theme::TEXT),
                         );
-                        if ui.button("Update").clicked() {
+                        if theme::hand(ui.button("Update")).clicked() {
                             action = 1;
                         }
-                        if ui.button("Dismiss").clicked() {
+                        if theme::hand(ui.button("Dismiss")).clicked() {
                             action = 2;
                         }
                     });
