@@ -8,6 +8,9 @@
 # Browser network captures (contain cookies and tokens)
 /samples/har/
 
+# WuWa RPC probe artifacts (site-change investigation working material)
+/wuwa_probe/
+
 # Local-only notes and working docs
 /AGENTS.md
 /NOTES.md

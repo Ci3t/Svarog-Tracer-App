@@ -167,6 +167,21 @@ pub fn load(game: Game, id: &str) -> Option<String> {
     fs::read_to_string(dir.join(file_name(game, id))).ok()
 }
 
+/// Age of the cached raw response for (game, id), from the file's mtime:
+/// `None` when there is no cached entry or its mtime is unreadable. Used for
+/// the "last updated Xm ago" note when a fresh response lost its histogram
+/// and the cached one is shown instead.
+pub fn age(game: Game, id: &str) -> Option<std::time::Duration> {
+    let dir = cache_dir()?;
+    let meta = fs::metadata(dir.join(file_name(game, id))).ok()?;
+    let modified = meta.modified().ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default(),
+    )
+}
+
 /// Cached (game, id) pairs, newest first by file modification time.
 pub fn list() -> Vec<(Game, String)> {
     let Some(dir) = cache_dir() else {

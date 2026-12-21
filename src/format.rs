@@ -74,6 +74,26 @@ pub fn sweep_path(peaks: &[Peak], cutoff: u32) -> Vec<SweepStep> {
 /// Multi-line copyable summary. The "Shortcut:" line uses the exact reference
 /// format; other lines follow the format documented in NOTES.md.
 pub fn summary(stats: &BannerStats, symbols: Symbols) -> String {
+    // Site-change fallback (WuWa Dec-2026): no histogram, only aggregate
+    // totals. Never a red error; the copied string says so plainly.
+    if !stats.histogram_available {
+        let mut lines = vec![format!(
+            "Warp Analyzer — {} #{}",
+            stats.game.label(),
+            stats.banner_id
+        )];
+        let mut totals = format!("Total 5{}: {}", symbols.star, stats.total_pulls_5);
+        if stats.users > 0 {
+            totals.push_str(&format!("   Users: {}", stats.users));
+        }
+        for (label, value) in &stats.extra_totals {
+            totals.push_str(&format!("   {label}: {value}"));
+        }
+        lines.push(totals);
+        lines.push("Pity chart not available right now".to_string());
+        return lines.join("\n");
+    }
+
     let window = stats.pity_window();
     let peaks = detect_lucky_peaks(stats);
     let cutoff = if stats.game == Game::WuWa {
@@ -204,6 +224,8 @@ mod tests {
                 name: "X".into(),
                 count: 1,
             }],
+            histogram_available: true,
+            extra_totals: Vec::new(),
         };
         let text = summary(&stats, Symbols { star: "*" });
         assert!(text.contains("Warp Analyzer — HSR #2142"), "{text}");
@@ -220,5 +242,33 @@ mod tests {
         let wuwa_text = summary(&wuwa, Symbols { star: "*" });
         assert!(!wuwa_text.contains("Users:"), "{wuwa_text}");
         assert!(!wuwa_text.contains("win rate"), "{wuwa_text}");
+    }
+
+    /// Site-change fallback summary (WuWa Dec-2026): totals plus one plain
+    /// "not available" line, never the histogram-derived cards, never an error.
+    #[test]
+    fn partial_summary_shows_totals_and_fallback_line() {
+        let stats = BannerStats {
+            game: Game::WuWa,
+            banner_id: "100046".into(),
+            total_pulls_5: 32413,
+            users: 21915,
+            count_win_5: 0,
+            count_lose_5: 0,
+            pulls: BTreeMap::new(),
+            chance: BTreeMap::new(),
+            items: Vec::new(),
+            histogram_available: false,
+            extra_totals: vec![("Total 4*".into(), 199424)],
+        };
+        let text = summary(&stats, Symbols { star: "*" });
+        assert!(text.contains("Warp Analyzer — WuWa #100046"), "{text}");
+        assert!(text.contains("Total 5*: 32413   Users: 21915   Total 4*: 199424"), "{text}");
+        assert!(text.contains("Pity chart not available right now"), "{text}");
+        // No histogram-derived lines in the fallback.
+        assert!(!text.contains("Median roll"), "{text}");
+        assert!(!text.contains("Soft pity rate"), "{text}");
+        assert!(!text.contains("Lucky peaks"), "{text}");
+        assert!(!text.contains("Shortcut"), "{text}");
     }
 }

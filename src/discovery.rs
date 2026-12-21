@@ -834,6 +834,8 @@ mod tests {
             pulls: Default::default(),
             chance: Default::default(),
             items: vec![],
+            histogram_available: true,
+            extra_totals: vec![],
         }
     }
 

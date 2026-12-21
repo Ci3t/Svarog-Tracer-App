@@ -171,6 +171,8 @@ pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
         pulls,
         chance,
         items: Vec::new(),
+        histogram_available: true,
+        extra_totals: Vec::new(),
     })
 }
 

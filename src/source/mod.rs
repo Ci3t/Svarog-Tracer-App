@@ -23,6 +23,46 @@ pub fn parse(game: Game, id: &str, raw: &str) -> Result<BannerStats, String> {
     }
 }
 
+/// Parse with named-strategy bookkeeping (WuWa only today; other games have a
+/// single strategy and report `None`). `strategy` names the extraction that
+/// produced the result; `None` means every strategy failed. The fetch worker
+/// logs strategy changes from this; the plain [`parse`] keeps the single-result
+/// behaviour every other caller uses.
+pub fn parse_with_strategy(
+    game: Game,
+    id: &str,
+    raw: &str,
+) -> (Result<BannerStats, String>, Option<&'static str>) {
+    match game {
+        Game::Hsr => (hsr::parse(id, raw), None),
+        Game::Genshin => (genshin::parse(id, raw), None),
+        Game::WuWa => wuwa::parse_with_strategy(id, raw),
+    }
+}
+
+/// Last winning WuWa strategy of this session. `Mutex::new` is const-evaluable;
+/// a poisoned lock recovers via `into_inner` (no unwrap outside tests).
+static LAST_WUWA_STRATEGY: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Log strategy changes for warnings.log (NOTES.md "WuWa stats strategies"):
+/// "wuwa source changed: now using <strategy>" when the winning strategy
+/// differs from the last one, "wuwa: all strategies failed for #<id>" when
+/// nothing produced stats. Called from the fetch worker only.
+pub fn note_wuwa_strategy(strategy: Option<&'static str>, id: &str) {
+    match strategy {
+        Some(name) => {
+            let mut last = LAST_WUWA_STRATEGY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *last != Some(name) {
+                log::warn!("wuwa source changed: now using {name}");
+                *last = Some(name);
+            }
+        }
+        None => log::warn!("wuwa: all strategies failed for #{id}"),
+    }
+}
+
 /// Best-effort display name lifted from a raw source response, for banners
 /// that are not in the saved list. `None` when the source carries no name -
 /// the caller then falls back to a type-based label. The WuWa tracker page

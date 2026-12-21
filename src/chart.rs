@@ -457,6 +457,8 @@ mod tests {
             pulls: pulls.iter().copied().collect::<BTreeMap<u32, u64>>(),
             chance: chance.iter().copied().collect::<BTreeMap<u32, f64>>(),
             items: Vec::new(),
+            histogram_available: true,
+            extra_totals: Vec::new(),
         }
     }
 

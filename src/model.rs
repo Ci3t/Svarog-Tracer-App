@@ -67,6 +67,15 @@ pub struct BannerStats {
     /// reference data model; a future feature will surface it.
     #[allow(dead_code)]
     pub items: Vec<BannerItem>,
+    /// false when the source no longer serves a per-pity histogram (WuWa's
+    /// Dec-2026 site change: the stats subtree is a 404 error fallback). Only
+    /// aggregate totals are available then: the UI shows the totals cards and
+    /// one muted "Pity chart not available right now" line, and hides the
+    /// chart, median, soft pity rate, lucky peaks, shortcut and sweep cards.
+    pub histogram_available: bool,
+    /// Aggregate totals beyond `total_pulls_5` / `users` (label, value) pairs
+    /// in source order, for sources that report totals without a histogram.
+    pub extra_totals: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +432,8 @@ mod tests {
             pulls,
             chance,
             items: Vec::new(),
+            histogram_available: true,
+            extra_totals: Vec::new(),
         }
     }
 
@@ -500,6 +511,8 @@ mod tests {
             pulls,
             chance: BTreeMap::new(),
             items: Vec::new(),
+            histogram_available: true,
+            extra_totals: Vec::new(),
         };
         let peaks = detect_lucky_peaks(&stats);
         assert_eq!(peaks.len(), 1);

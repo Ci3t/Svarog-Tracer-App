@@ -278,36 +278,142 @@ pub fn og_title(html: &str) -> Option<String> {
     }
 }
 
-pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
-    match parse_adaptive(raw) {
-        Some(stats) => Ok(BannerStats {
-            game: Game::WuWa,
-            banner_id: id.trim().to_string(),
-            total_pulls_5: stats.total_pulls_5,
-            users: 0,
-            count_win_5: 0,
-            count_lose_5: 0,
-            pulls: stats.pulls,
-            chance: stats.chance,
-            items: stats.items,
-        }),
-        // The page is a real banner page (og:title present) but carries no
-        // histogram: wuwatracker.com stopped server-rendering the pity stats
-        // (Dec-2025 site update, the chart component now loads them via RPC).
-        // Say exactly that; the generic "all strategies failed" reads like an
-        // app bug and is misleading for every banner.
-        None if og_title(raw).is_some() => Err(
-            "wuwatracker.com no longer serves the pity histogram in the page \
-             (the site was updated to load it interactively), so WuWa stats \
-             cannot be fetched directly right now."
-                .to_string(),
-        ),
-        None => Err(
+/// Ordered named strategies for WuWa stats (NOTES.md "WuWa stats
+/// strategies"). The list stays open: a future source (a published JSON
+/// snapshot, a restored RPC route) is one entry at the front.
+///
+/// (a) `embedded_histogram` - the pity histogram embedded in the page HTML
+///     (the old RSC method; still works for cached and older pages).
+/// (b) `client_rpc` - the page's own client-side data request
+///     (`/api/v1/rpc`). BLOCKED as of 2026-12-21, not implemented: the
+///     endpoint 404s on every route probed (including routes that answered
+///     401 before), there is no public stats procedure, and the stats page's
+///     stats subtree is a `NEXT_HTTP_ERROR_FALLBACK;404` error. Nothing to
+///     call without faking it; documented in STATUS.md.
+/// (c) `server_totals` - aggregate totals a page may still server-render
+///     without a histogram (`totalUsers`, `pullsFiveStar`, ...). No chart:
+///     the UI shows the totals cards and one muted "Pity chart not
+///     available right now" line instead of a red error.
+pub const STRATEGY_EMBEDDED: &str = "embedded_histogram";
+pub const STRATEGY_SERVER_TOTALS: &str = "server_totals";
+
+/// Aggregate totals a WuWa page may still server-render without a histogram.
+/// Only fields that really exist are parsed; nothing is invented.
+pub struct WuWaTotals {
+    pub users: u64,
+    pub total_pulls_5: u64,
+    /// Extra totals beyond users and 5-star pulls, in source order.
+    pub extra: Vec<(String, u64)>,
+}
+
+/// One aggregate field from the page. The RSC payload escapes JSON
+/// (`totalUsers\":214145`); plain JSON (`"totalUsers":214145`) is accepted
+/// too. `None` when the field is absent.
+fn total_field(html: &str, field: &str) -> Option<u64> {
+    let pattern = format!(r#"{field}\\?"?\s*:\s*(\d+)"#);
+    let re = Regex::new(&pattern).ok()?;
+    re.captures(html)?.get(1)?.as_str().parse().ok()
+}
+
+/// Strategy (c): the aggregate totals that remain server-rendered on a page
+/// whose histogram is gone. `None` when the page carries no totals at all -
+/// the live Dec-2026 pages carry none (the stats subtree is a 404 error
+/// fallback), so those become the empty partial state, not an error.
+pub fn parse_totals(html: &str) -> Option<WuWaTotals> {
+    let users = total_field(html, "totalUsers").unwrap_or(0);
+    let total_pulls_5 = total_field(html, "pullsFiveStar").unwrap_or(0);
+    let mut extra = Vec::new();
+    if let Some(count) = total_field(html, "pullsFourStar") {
+        extra.push(("Total 4*".to_string(), count));
+    }
+    if let Some(count) = total_field(html, "pullsThreeStar") {
+        extra.push(("Total 3*".to_string(), count));
+    }
+    if users == 0 && total_pulls_5 == 0 && extra.is_empty() {
+        return None;
+    }
+    Some(WuWaTotals {
+        users,
+        total_pulls_5,
+        extra,
+    })
+}
+
+fn full_stats(id: &str, stats: WuWaStats) -> BannerStats {
+    BannerStats {
+        game: Game::WuWa,
+        banner_id: id.trim().to_string(),
+        total_pulls_5: stats.total_pulls_5,
+        users: 0,
+        count_win_5: 0,
+        count_lose_5: 0,
+        pulls: stats.pulls,
+        chance: stats.chance,
+        items: stats.items,
+        histogram_available: true,
+        extra_totals: Vec::new(),
+    }
+}
+
+fn partial_stats(id: &str, totals: WuWaTotals) -> BannerStats {
+    BannerStats {
+        game: Game::WuWa,
+        banner_id: id.trim().to_string(),
+        total_pulls_5: totals.total_pulls_5,
+        users: totals.users,
+        count_win_5: 0,
+        count_lose_5: 0,
+        pulls: BTreeMap::new(),
+        chance: BTreeMap::new(),
+        items: Vec::new(),
+        histogram_available: false,
+        extra_totals: totals.extra,
+    }
+}
+
+/// Parse with named-strategy bookkeeping: the result plus the strategy that
+/// produced it (`None` when every strategy failed). The fetch worker logs
+/// strategy changes from this (NOTES.md); plain [`parse`] keeps the
+/// single-result behaviour every other caller uses.
+pub fn parse_with_strategy(
+    id: &str,
+    html: &str,
+) -> (Result<BannerStats, String>, Option<&'static str>) {
+    // (a) The histogram embedded in the page (old RSC method).
+    if let Some(stats) = parse_adaptive(html) {
+        return (Ok(full_stats(id, stats)), Some(STRATEGY_EMBEDDED));
+    }
+    // (c) Aggregate totals without a histogram.
+    if let Some(totals) = parse_totals(html) {
+        return (Ok(partial_stats(id, totals)), Some(STRATEGY_SERVER_TOTALS));
+    }
+    // A real banner page (og:title) with nothing to show: not an error. The
+    // UI's partial state explains it ("Pity chart not available right now").
+    if og_title(html).is_some() {
+        return (
+            Ok(partial_stats(
+                id,
+                WuWaTotals {
+                    users: 0,
+                    total_pulls_5: 0,
+                    extra: Vec::new(),
+                },
+            )),
+            None,
+        );
+    }
+    (
+        Err(
             "WuWa: could not extract the pity histogram from wuwatracker.com HTML \
              (all parser strategies failed)"
                 .to_string(),
         ),
-    }
+        None,
+    )
+}
+
+pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
+    parse_with_strategy(id, raw).0
 }
 
 #[cfg(test)]
@@ -467,21 +573,76 @@ mod tests {
         assert!(err.contains("all parser strategies failed"), "{err}");
     }
 
-    /// A real banner page after the Dec-2025 site update: og:title present,
-    /// chart labels as i18n strings, but no histogram anywhere. The error must
-    /// name the site change, not the generic "all strategies failed".
+    /// A real banner page after the Dec-2026 site update: og:title present,
+    /// chart labels as i18n strings, no histogram and no totals anywhere
+    /// (the stats subtree is a 404 error fallback). Not an error: an empty
+    /// partial state the UI explains with one muted line.
     #[test]
-    fn site_change_page_reports_the_site_update() {
+    fn site_change_page_is_partial_not_error() {
         let html = r#"<html><head>
 <meta property="og:title" content="Aem Skill Issue | Global Statistics | WuWa Tracker"/>
 <meta property="og:image" content="https://wuwatracker.com/img/og/tracker-stats.png"/>
 </head><body><script>self.__next_f.push([1,"..."])</script>
 <span>rarity_pulls_per_pity</span></body></html>"#;
-        let err = parse("100046", html).unwrap_err();
-        assert!(err.contains("no longer serves the pity histogram"), "{err}");
-        assert!(err.contains("site was updated"), "{err}");
-        // The generic wording must NOT appear: this is a known site change,
-        // not a parser regression.
-        assert!(!err.contains("all parser strategies failed"), "{err}");
+        let (result, strategy) = parse_with_strategy("100046", html);
+        let stats = result.expect("a real banner page is never an error");
+        assert!(!stats.histogram_available);
+        assert_eq!(stats.total_pulls_5, 0);
+        assert_eq!(stats.users, 0);
+        assert!(strategy.is_none(), "no strategy produced stats: {strategy:?}");
+    }
+
+    /// A page that still server-renders the aggregate totals (older pages,
+    /// or the site restoring them): totals parse without a histogram, the
+    /// UI shows them as cards instead of a red error.
+    #[test]
+    fn totals_only_page_parses_to_partial_with_totals() {
+        let html = r#"<html><head>
+<meta property="og:title" content="Aem Skill Issue | Global Statistics | WuWa Tracker"/>
+</head><body><script>self.__next_f.push([1,"{\"totalUsers\":21915,\"pullsFiveStar\":32413,\"pullsFourStar\":199424,\"pullsThreeStar\":1417487}"])</script>
+</body></html>"#;
+        let (result, strategy) = parse_with_strategy("100046", html);
+        let stats = result.expect("totals parse without a histogram");
+        assert!(!stats.histogram_available);
+        assert_eq!(strategy, Some(STRATEGY_SERVER_TOTALS));
+        assert_eq!(stats.users, 21915);
+        assert_eq!(stats.total_pulls_5, 32413);
+        assert_eq!(
+            stats.extra_totals,
+            vec![
+                ("Total 4*".to_string(), 199424),
+                ("Total 3*".to_string(), 1417487),
+            ]
+        );
+    }
+
+    /// The embedded-histogram strategy (a) still reports itself: the sample
+    /// parses to full stats with the strategy named for the change log.
+    #[test]
+    fn embedded_histogram_page_reports_strategy() {
+        let (result, strategy) = parse_with_strategy("100038", SAMPLE);
+        let stats = result.expect("sample parses");
+        assert!(stats.histogram_available);
+        assert_eq!(strategy, Some(STRATEGY_EMBEDDED));
+    }
+
+    /// A changed or corrupted response format gives a readable result, not a
+    /// panic: broken histogram JSON falls through to whatever else the page
+    /// carries (totals here), and a page with nothing readable is the empty
+    /// partial state when og:title exists.
+    #[test]
+    fn corrupted_histogram_falls_through_no_panic() {
+        let html = r#"<html><head>
+<meta property="og:title" content="Broken Banner | Global Statistics | WuWa Tracker"/>
+</head><body><script>self.__next_f.push([1,"{\"histogram\":{\"1\":,,,\"label\":\"5✦ Pulls per Pity\"}"])</script>
+<span class="totalUsers">21915</span><span class="pullsFiveStar">32413</span>
+</body></html>"#;
+        let (result, strategy) = parse_with_strategy("100046", html);
+        let stats = result.expect("readable fallback, never a panic");
+        assert!(!stats.histogram_available);
+        // The span-wrapped totals are not the JSON shape the strategy
+        // documents, so they do not parse: the empty partial stands.
+        assert_eq!(stats.total_pulls_5, 0);
+        assert!(strategy.is_none());
     }
 }

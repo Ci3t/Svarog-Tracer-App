@@ -39,6 +39,10 @@ enum FetchMsg {
         game: Game,
         id: String,
         stats: Box<BannerStats>,
+        /// When the cached entry shown instead of a histogram-less fresh
+        /// response was last written (cache-protection path): drives the
+        /// "last updated Xm ago" note. `None` for a fresh response.
+        cache_age: Option<std::time::Duration>,
     },
     Err {
         seq: u64,
@@ -253,6 +257,10 @@ struct Loaded {
     series: Vec<chart::ChartPoint>,
     /// Rolls flagged as lucky peaks: yellow bars + tooltip marker.
     peaks: Vec<u32>,
+    /// When the cached entry shown instead of a histogram-less fresh response
+    /// was last written (cache-protection path): drives the "last updated
+    /// Xm ago" note under the header. `None` for a fresh response.
+    cache_age: Option<std::time::Duration>,
 }
 
 /// Placeholder for a stat the source does not report (never invent a value).
@@ -356,6 +364,8 @@ pub struct WarpTool {
     check_toast: Option<(String, bool)>,
     /// Persistent new-banner toast with Update/Dismiss buttons.
     new_toast: Option<NewToast>,
+    /// True while a long toast is expanded via its "Details" button.
+    toast_expanded: bool,
     /// IDs the user dismissed: the same batch never toasts again.
     dismissed_new: Vec<String>,
     /// Unix seconds of the next silent periodic check; `u64::MAX` means not
@@ -458,6 +468,7 @@ impl WarpTool {
             },
             check_toast: None,
             new_toast: None,
+            toast_expanded: false,
             dismissed_new: Vec::new(),
             auto_check_at: u64::MAX,
         };
@@ -548,7 +559,7 @@ impl WarpTool {
             // catch_unwind: a worker panic becomes a readable error reply
             // instead of a dead thread the UI would have to guess about.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (|| -> Result<BannerStats, String> {
+                (|| -> Result<(BannerStats, Option<std::time::Duration>), String> {
                     let url = source::url_for(game, &id);
                     let raw = fetch::get(&url).map_err(|err| {
                         if err.is_block() {
@@ -557,18 +568,45 @@ impl WarpTool {
                             err.to_string()
                         }
                     })?;
-                    // Cache first: a parse failure still leaves the raw response.
+                    if game != Game::WuWa {
+                        // Cache first: a parse failure still leaves the raw
+                        // response.
+                        let _ = cache::save(game, &id, &raw);
+                        return source::parse(game, &id, &raw).map(|stats| (stats, None));
+                    }
+                    // WuWa: named strategies + cache protection. The site
+                    // stopped server-rendering the pity histogram (Dec-2026):
+                    // a fresh response without a histogram - or one that fails
+                    // to parse - must never replace a cached entry that has
+                    // one.
+                    let (parsed, strategy) = source::parse_with_strategy(game, &id, &raw);
+                    source::note_wuwa_strategy(strategy, &id);
+                    let fresh_histogram =
+                        matches!(&parsed, Ok(stats) if stats.histogram_available);
+                    let cached_stats = cache::load(game, &id)
+                        .and_then(|old_raw| source::parse(game, &id, &old_raw).ok());
+                    let cached_histogram =
+                        cached_stats.as_ref().is_some_and(|s| s.histogram_available);
+                    if wuwa_show_cached(fresh_histogram, cached_histogram)
+                        && let Some(old_stats) = cached_stats
+                    {
+                        log::warn!(
+                            "wuwa: histogram gone from fresh response for #{id}; showing cached data"
+                        );
+                        return Ok((old_stats, cache::age(game, &id)));
+                    }
                     let _ = cache::save(game, &id, &raw);
-                    source::parse(game, &id, &raw)
+                    parsed.map(|stats| (stats, None))
                 })()
             }))
             .unwrap_or_else(|payload| Err(panic_text(&payload)));
             let msg = match result {
-                Ok(stats) => FetchMsg::Ok {
+                Ok((stats, cache_age)) => FetchMsg::Ok {
                     seq,
                     game,
                     id: id.clone(),
                     stats: Box::new(stats),
+                    cache_age,
                 },
                 Err(err) => FetchMsg::Err { seq, err },
             };
@@ -589,7 +627,9 @@ impl WarpTool {
             return; // stale reply from an older request or a previous game
         }
         match msg {
-            FetchMsg::Ok { stats, .. } => {
+            FetchMsg::Ok {
+                stats, cache_age, ..
+            } => {
                 for warning in chart::chance_sanity_warnings(&stats) {
                     log::warn!("{warning}");
                 }
@@ -601,6 +641,7 @@ impl WarpTool {
                     summary,
                     series: chart::series(&stats),
                     peaks: Self::peak_rolls(&stats),
+                    cache_age,
                 };
                 // Dynamic card (task C): an ID not in the banner row gets a
                 // temporary card at the front.
@@ -1581,6 +1622,7 @@ impl WarpTool {
                         summary,
                         series,
                         peaks,
+                        cache_age: None,
                     };
                     self.store.insert((game, id.to_string()), loaded.clone());
                     self.loaded = Some(loaded);
@@ -2000,12 +2042,52 @@ impl WarpTool {
                 }
             });
         });
+        // Cache-protection path: the fresh response lost its histogram and
+        // the cached one is shown instead. Say when it was updated.
+        if let Some(age) = loaded.cache_age {
+            ui.label(
+                egui::RichText::new(format!("last updated {} ago", ago(age)))
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
+        }
     }
 
     /// Stat cards in display order. Users and 50/50 win appear ONLY when the
     /// source reports real data; every other card is always present.
     fn card_specs(&self, loaded: &Loaded) -> Vec<Card> {
         let stats = &loaded.stats;
+        // Site-change fallback (WuWa Dec-2026): no histogram, only the totals
+        // the page still reports. Median, soft pity rate, lucky peaks,
+        // shortcut and sweep all need the histogram, so they stay hidden.
+        if !stats.histogram_available {
+            let mut cards = Vec::new();
+            if stats.total_pulls_5 > 0 {
+                cards.push(Card::Num {
+                    title: format!("Total 5{}", self.symbols.star),
+                    value: stats.total_pulls_5 as f64,
+                    decimals: 0,
+                    suffix: String::new(),
+                });
+            }
+            if stats.users > 0 {
+                cards.push(Card::Num {
+                    title: "Users".to_string(),
+                    value: stats.users as f64,
+                    decimals: 0,
+                    suffix: String::new(),
+                });
+            }
+            for (label, value) in &stats.extra_totals {
+                cards.push(Card::Num {
+                    title: label.clone(),
+                    value: *value as f64,
+                    decimals: 0,
+                    suffix: String::new(),
+                });
+            }
+            return cards;
+        }
         // Same cutoff rule as format::summary (NOTES.md): WuWa peaks are
         // measured against hard pity, everything else against soft pity.
         let window = stats.pity_window();
@@ -2327,7 +2409,18 @@ impl WarpTool {
     /// window height, never below `theme::CHART_MIN_H` (the page then
     /// scrolls instead of squashing it).
     fn show_charts(&mut self, ui: &mut egui::Ui) {
-        if self.loaded.is_none() {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        // Site-change fallback (WuWa Dec-2026): no histogram, no chart. One
+        // muted line explains it; no reserved height, the page simply ends.
+        if !loaded.stats.histogram_available {
+            ui.add_space(theme::GAP);
+            ui.label(
+                egui::RichText::new("Pity chart not available right now")
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
             return;
         }
         // Reserve the page's bottom padding so the x-axis labels are never
@@ -2360,31 +2453,87 @@ impl WarpTool {
     }
 
     /// Small dismissible notification row (fetch error or check result).
-    /// Returns true when the user clicked the ×.
-    fn toast_frame(&self, ui: &mut egui::Ui, msg: &str, is_err: bool) -> bool {
+    /// Long messages wrap and collapse to one truncated line with a "Details"
+    /// expander (the full text is also in the hover tooltip); the × is always
+    /// visible. Returns true when the user clicked the ×.
+    fn toast_frame(&mut self, ui: &mut egui::Ui, msg: &str, is_err: bool) -> bool {
         let (fill, stroke, text) = if is_err {
             (theme::ERROR_BG, theme::ERROR_BORDER, theme::ERROR_TEXT)
         } else {
             (theme::CARD, theme::BORDER, theme::TEXT)
         };
+        // Long messages truncate to one line until expanded (bug: the long
+        // red error text used to run past the right edge of the window).
+        let long = msg.chars().count() > TOAST_INLINE_CHARS;
+        let shown = toast_display(msg, self.toast_expanded);
         let mut dismissed = false;
-        ui.horizontal(|ui| {
-            egui::Frame::group(ui.style())
-                .fill(fill)
-                .stroke(egui::Stroke::new(1.0, stroke))
-                .corner_radius(egui::CornerRadius::same(theme::R_CARD))
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(text, msg);
-                        if theme::hand(ui.small_button("\u{d7}")).clicked() {
-                            dismissed = true;
+        egui::Frame::group(ui.style())
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .corner_radius(egui::CornerRadius::same(theme::R_CARD))
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                // horizontal_top keeps the × at the top-right while the text
+                // wraps to multiple lines.
+                ui.horizontal_top(|ui| {
+                    let label = ui.add(
+                        egui::Label::new(egui::RichText::new(&shown).color(text)).wrap(),
+                    );
+                    if long {
+                        label.on_hover_text(msg);
+                        let btn_text = if self.toast_expanded { "Less" } else { "Details" };
+                        if theme::hand(ui.small_button(btn_text)).clicked() {
+                            self.toast_expanded = !self.toast_expanded;
+                            ui.ctx().request_repaint();
                         }
-                    });
+                    }
+                    if theme::hand(ui.small_button("\u{d7}")).clicked() {
+                        dismissed = true;
+                    }
                 });
-        });
+            });
         ui.add_space(theme::GAP);
         dismissed
+    }
+}
+
+/// Longest toast message shown inline before it collapses to "Details".
+const TOAST_INLINE_CHARS: usize = 110;
+
+/// Text shown for a toast message. Long messages collapse to one truncated
+/// line (with an ellipsis) until the user expands them via "Details"; short
+/// messages are shown verbatim. Pure so it is unit-testable.
+fn toast_display(msg: &str, expanded: bool) -> String {
+    if msg.chars().count() > TOAST_INLINE_CHARS && !expanded {
+        let head: String = msg.chars().take(TOAST_INLINE_CHARS).collect();
+        format!("{head}…")
+    } else {
+        msg.to_string()
+    }
+}
+
+/// Cache-protection decision (WuWa, NOTES.md): a fresh response that lost
+/// its histogram - or failed to parse - must never replace a cached entry
+/// that has one. Pure so it is unit-testable without touching the file
+/// system; the worker does the I/O around it.
+///
+/// Returns `true` when the cached entry should be shown instead of the
+/// fresh response (and the cache must be left untouched).
+fn wuwa_show_cached(fresh_histogram: bool, cached_histogram: bool) -> bool {
+    !fresh_histogram && cached_histogram
+}
+
+/// Human age for the "last updated Xm ago" note.
+fn ago(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        "just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
     }
 }
 
@@ -2631,10 +2780,18 @@ impl Tool for WarpTool {
                 .corner_radius(theme::R_CARD)
                 .inner_margin(theme::CARD_PAD)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("New banners detected: {}", toast.names))
+                    // horizontal_top + wrap: long name lists wrap instead of
+                    // running past the right edge; buttons stay top-right.
+                    ui.horizontal_top(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "New banners detected: {}",
+                                    toast.names
+                                ))
                                 .color(theme::TEXT),
+                            )
+                            .wrap(),
                         );
                         if theme::hand(ui.button("Update")).clicked() {
                             action = 1;
@@ -2669,15 +2826,18 @@ impl Tool for WarpTool {
             let cards = self.card_specs(loaded);
             self.show_cards(ui, &cards);
             // PULL STRATEGY sits directly below the stat cards (spec order).
-            let window = loaded.stats.pity_window();
-            let cutoff = if loaded.stats.game == Game::WuWa {
-                window.hard_pity
-            } else {
-                window.soft_pity_start
-            };
-            let peaks = model::detect_lucky_peaks(&loaded.stats);
-            let pairs: Vec<(u32, f64)> = peaks.iter().map(|p| (p.roll, p.chance)).collect();
-            self.show_strategy(ui, &pairs, cutoff);
+            // It needs the histogram, so it hides with it in the fallback.
+            if loaded.stats.histogram_available {
+                let window = loaded.stats.pity_window();
+                let cutoff = if loaded.stats.game == Game::WuWa {
+                    window.hard_pity
+                } else {
+                    window.soft_pity_start
+                };
+                let peaks = model::detect_lucky_peaks(&loaded.stats);
+                let pairs: Vec<(u32, f64)> = peaks.iter().map(|p| (p.roll, p.chance)).collect();
+                self.show_strategy(ui, &pairs, cutoff);
+            }
         }
         ui.add_space(theme::GAP);
         self.show_charts(ui);
@@ -2836,12 +2996,61 @@ mod tests {
         source::parse(Game::Genshin, "300110", &raw).expect("genshin sample must parse")
     }
 
+    /// Long error text must collapse to one line until "Details" is clicked
+    /// (bug: it used to run past the right edge of the window), and the
+    /// collapsed/expanded states must both render without panicking.
+    #[test]
+    fn long_error_toast_truncates_and_expands() {
+        let short = "network is offline";
+        assert_eq!(toast_display(short, false), short);
+        let long = "x".repeat(TOAST_INLINE_CHARS + 40);
+        let collapsed = toast_display(&long, false);
+        assert_eq!(collapsed.chars().count(), TOAST_INLINE_CHARS + 1); // head + ellipsis
+        assert!(collapsed.ends_with('…'));
+        assert_eq!(toast_display(&long, true), long);
+        // Exactly at the limit stays inline (no ellipsis, no Details button).
+        let exact = "y".repeat(TOAST_INLINE_CHARS);
+        assert_eq!(toast_display(&exact, false), exact);
+
+        // Headless render of both states: no panic, view stays coherent.
+        let ctx = egui::Context::default();
+        let mut app = WarpTool::new(symbols());
+        app.error = Some(long.clone());
+        let frame = |app: &mut WarpTool| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.logic(&ctx);
+                app.ui(ui);
+            });
+        };
+        frame(&mut app); // collapsed
+        app.toast_expanded = true;
+        frame(&mut app); // expanded
+        app.toast_expanded = false;
+        frame(&mut app);
+        assert!(app.error.as_deref() == Some(long.as_str()));
+    }
+
+    /// Cache protection (WuWa): a histogram-less (or failed) fresh response
+    /// must never displace a cached entry that still has the histogram; in
+    /// every other combination the fresh response wins and overwrites.
+    #[test]
+    fn cache_protection_histogramless_fresh_never_replaces_cached_histogram() {
+        // Fresh has the histogram: always shown, cache overwritten.
+        assert!(!wuwa_show_cached(true, true));
+        assert!(!wuwa_show_cached(true, false));
+        // Fresh lost it, cache still has one: show cached, keep the cache.
+        assert!(wuwa_show_cached(false, true));
+        // Both histogram-less (or no cache at all): fresh partial wins.
+        assert!(!wuwa_show_cached(false, false));
+    }
+
     fn ok_msg(seq: u64, game: Game, id: &str, stats: BannerStats) -> FetchMsg {
         FetchMsg::Ok {
             seq,
             game,
             id: id.to_string(),
             stats: Box::new(stats),
+            cache_age: None,
         }
     }
 
