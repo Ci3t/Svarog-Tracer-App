@@ -366,8 +366,11 @@ fn footer_group_width(ui: &Ui, status_text: &str) -> f32 {
 
 /// The fixed footer bar: never overlaps the page (it is a panel), 36 px.
 /// The Discord / Twitch / YouTube group is centred as one row with equal
-/// 32 px gaps and stays centred at any width (rule 2).
-pub fn show(ui: &mut Ui, icons: &mut Option<FooterIcons>, poller: &mut TwitchPoller) {
+/// 32 px gaps and stays centred at any width (rule 2). The app version sits
+/// at the right edge; clicking it forces an update check. Returns whether
+/// the version label was clicked.
+pub fn show(ui: &mut Ui, icons: &mut Option<FooterIcons>, poller: &mut TwitchPoller) -> bool {
+    let mut version_clicked = false;
     ui.horizontal(|ui| {
         // Gaps are explicit `add_space` calls so the centring pad is exact.
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -419,7 +422,25 @@ pub fn show(ui: &mut Ui, icons: &mut Option<FooterIcons>, poller: &mut TwitchPol
         ui.add_space(GROUP_GAP);
 
         footer_link(ui, handles[2].clone(), YOUTUBE_URL, "@iiciet");
+
+        // Right edge: version, small and muted; click forces an update check.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let label = ui.add(
+                egui::Label::new(
+                    RichText::new(version)
+                        .size(11.0)
+                        .color(theme::MUTED),
+                )
+                .sense(egui::Sense::click()),
+            );
+            let label = label.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if label.clicked() {
+                version_clicked = true;
+            }
+        });
     });
+    version_clicked
 }
 
 #[cfg(test)]

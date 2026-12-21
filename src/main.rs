@@ -12,10 +12,12 @@ mod footer;
 mod format;
 mod image_source;
 mod model;
+mod settings;
 mod source;
 mod strategy;
 mod theme;
 mod tools;
+mod updater;
 
 /// `--screenshot <hsr|genshin|wuwa> <banner-id> [out.png] [WxH]` (task 6):
 /// load from cache, render one frame, save a PNG, exit. Anything else is
@@ -212,6 +214,10 @@ fn main() -> eframe::Result {
     // absent. Then the legacy image-bytes folder (memory-only now) goes.
     cache::migrate_legacy_dir();
     cache::purge_legacy_image_cache();
+    // Delete the `.old` exe left by a completed auto-update (if any).
+    if let Ok(exe) = std::env::current_exe() {
+        updater::cleanup_old(&exe);
+    }
     let perf = parse_perf_args();
     let twitch = parse_twitch_override();
     let (screenshot, (width, height)) = match parse_screenshot_args() {

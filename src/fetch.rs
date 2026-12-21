@@ -90,3 +90,44 @@ pub struct ImageBody {
     pub bytes: Vec<u8>,
     pub content_type: String,
 }
+
+/// Raw bytes with a hard size cap (release zips): reads in 64 KiB chunks,
+/// calls `on_progress(done, total)` where `total` is the Content-Length hint
+/// (0 when the server sends none), and fails as soon as the cap is exceeded.
+pub fn get_bytes_capped(
+    url: &str,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, FetchError> {
+    use std::io::Read;
+    let response = agent().get(url).call().map_err(|err| map_err(url, err))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut body = response.into_body();
+    let mut reader = body.as_reader();
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(total.min(max_bytes)).unwrap_or(0));
+    let mut chunk = [0u8; 65_536];
+    let mut done = 0u64;
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|err| FetchError::Net(format!("failed to read {url}: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        if done > max_bytes {
+            return Err(FetchError::Net(format!(
+                "{url} exceeds the {max_bytes} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        on_progress(done, total);
+    }
+    Ok(bytes)
+}

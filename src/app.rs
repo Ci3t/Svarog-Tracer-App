@@ -10,6 +10,7 @@ use crate::format::Symbols;
 use crate::model::Game;
 use crate::theme;
 use crate::tools::{Tool, warp::WarpTool};
+use crate::{settings, updater};
 
 /// `--screenshot <game> <id> [out.png]` (task 6): load from cache, render,
 /// save one PNG, exit. `stage` drives the frame sequence: 0 load view,
@@ -42,6 +43,295 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String
     .map_err(|e| format!("save {}: {e}", path.display()))
 }
 
+/// What the user clicked in the update dialog.
+enum UpdateAction {
+    Update,
+    Remind,
+    Skip,
+}
+
+/// Messages from the update worker threads.
+pub enum UpdateMsg {
+    /// The release check finished (network or 6 h cache).
+    Check(Result<updater::ReleaseInfo, String>),
+    /// Download progress: (bytes done, total; total 0 = unknown).
+    Progress(u64, u64),
+    /// Download + verify + extract finished: exe bytes ready to apply.
+    Installed(Result<Vec<u8>, String>),
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// GitHub Releases update state: one check per launch (the result is cached
+/// 6 h in settings.json), a premium dialog with Update / Remind / Skip, and
+/// a download with progress. All network work runs on worker threads; the UI
+/// only drains the channel and repaints while something is in flight.
+pub struct UpdateState {
+    checking: bool,
+    downloading: bool,
+    /// Release shown in the dialog (`None` = no dialog).
+    dialog: Option<updater::ReleaseInfo>,
+    /// (done, total) while downloading.
+    progress: Option<(u64, u64)>,
+    error: Option<String>,
+    rx: std::sync::mpsc::Receiver<UpdateMsg>,
+    /// Kept alive so workers never see a disconnected channel.
+    tx: std::sync::mpsc::Sender<UpdateMsg>,
+    /// The automatic launch check has been started (once per launch).
+    auto_started: bool,
+}
+
+impl UpdateState {
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            checking: false,
+            downloading: false,
+            dialog: None,
+            progress: None,
+            error: None,
+            rx,
+            tx,
+            auto_started: false,
+        }
+    }
+
+    /// Startup: reuse the cached release when it is younger than 6 h (no
+    /// request), otherwise run one silent check. Once per launch.
+    pub fn maybe_auto_check(&mut self) {
+        if self.auto_started {
+            return;
+        }
+        self.auto_started = true;
+        let s = settings::load();
+        let fresh = s.update_cached.as_ref().is_some_and(|c| {
+            epoch_now().saturating_sub(c.checked_at) < updater::CHECK_CACHE_SECS
+        });
+        if let Some(cached) = s.update_cached.filter(|_| fresh) {
+            self.handle_check(Ok(updater::ReleaseInfo {
+                version: cached.version,
+                notes: cached.notes,
+                zip_url: cached.zip_url,
+                sha_url: cached.sha_url,
+            }));
+            return;
+        }
+        self.spawn_check();
+    }
+
+    /// Footer version click: check now, ignoring the 6 h cache.
+    pub fn force_check(&mut self) {
+        if self.checking || self.downloading {
+            return;
+        }
+        self.error = None;
+        self.spawn_check();
+    }
+
+    fn spawn_check(&mut self) {
+        self.checking = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::fetch::get(&updater::latest_api_url())
+                .map_err(|e| e.to_string())
+                .and_then(|json| {
+                    updater::parse_latest_release(&json).ok_or_else(|| {
+                        "the latest release has no usable windows asset".to_owned()
+                    })
+                });
+            let _ = tx.send(UpdateMsg::Check(result));
+        });
+    }
+
+    fn handle_check(&mut self, result: Result<updater::ReleaseInfo, String>) {
+        self.checking = false;
+        match result {
+            Ok(info) => {
+                // Cache the result 6 h so relaunches do not spam the API.
+                let mut s = settings::load();
+                s.update_check_at = epoch_now();
+                s.update_cached = Some(updater::to_cached(&info, s.update_check_at));
+                if let Err(e) = settings::save(&s) {
+                    log::warn!("settings save failed: {e}");
+                }
+                if let updater::Decision::Show(release) = updater::decide(&s, &info) {
+                    self.dialog = Some(release);
+                }
+            }
+            // Failures are silent: log only, never a user-facing error.
+            Err(e) => log::warn!("update check failed: {e}"),
+        }
+    }
+
+    fn start_download(&mut self, info: &updater::ReleaseInfo) {
+        if self.downloading {
+            return;
+        }
+        self.downloading = true;
+        self.error = None;
+        self.progress = Some((0, 0));
+        let tx = self.tx.clone();
+        let zip_url = info.zip_url.clone();
+        let sha_url = info.sha_url.clone();
+        std::thread::spawn(move || {
+            let result = updater::download_and_verify(&zip_url, &sha_url, |done, total| {
+                let _ = tx.send(UpdateMsg::Progress(done, total));
+            });
+            let _ = tx.send(UpdateMsg::Installed(result));
+        });
+    }
+
+    /// Drain worker messages; repaint while anything is in flight.
+    pub fn drain(&mut self, ctx: &egui::Context) {
+        let mut got = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            got = true;
+            match msg {
+                UpdateMsg::Check(result) => self.handle_check(result),
+                UpdateMsg::Progress(done, total) => self.progress = Some((done, total)),
+                UpdateMsg::Installed(result) => {
+                    self.downloading = false;
+                    self.progress = None;
+                    match result {
+                        Ok(bytes) => self.apply_update(&bytes),
+                        // Keep the old exe; readable error, retry possible.
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+        }
+        if got || self.downloading {
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_update(&mut self, exe_bytes: &[u8]) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.error = Some("cannot locate the running executable".to_owned());
+            return;
+        };
+        match updater::replace_exe(&exe, exe_bytes).and_then(|()| updater::spawn_replacement(&exe))
+        {
+            Ok(()) => std::process::exit(0),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// The update dialog: centred modal over a dimmed screen.
+    pub fn draw(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.dialog.clone() else {
+            return;
+        };
+        let current = updater::current_version();
+        let modal = egui::Modal::new(egui::Id::new("update_dialog"))
+            .backdrop_color(egui::Color32::from_black_alpha(170))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(theme::R_CARD as f32)
+                    .inner_margin(egui::Margin::same(20)),
+            );
+        let mut action: Option<UpdateAction> = None;
+        modal.show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Version {} is available", info.version))
+                        .size(16.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(format!("you have v{current}"))
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+                if info.notes.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No release notes.")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&info.notes).size(12.0).color(theme::MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(12.0);
+                if self.downloading {
+                    let (done, total) = self.progress.unwrap_or((0, 0));
+                    let fraction = if total > 0 {
+                        done as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(if total > 0 {
+                        format!("Downloading… {:.0}%", fraction * 100.0)
+                    } else {
+                        "Downloading…".into()
+                    }));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.1} MB of {:.1} MB",
+                            done as f64 / 1_048_576.0,
+                            total.max(done) as f64 / 1_048_576.0
+                        ))
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                } else {
+                    if let Some(err) = &self.error {
+                        ui.colored_label(theme::ERROR_TEXT, err.as_str());
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Update now").clicked() {
+                            action = Some(UpdateAction::Update);
+                        }
+                        if ui.button("Remind me later").clicked() {
+                            action = Some(UpdateAction::Remind);
+                        }
+                        if ui.button("Skip this version").clicked() {
+                            action = Some(UpdateAction::Skip);
+                        }
+                    });
+                }
+            });
+        });
+        match action {
+            Some(UpdateAction::Update) => self.start_download(&info),
+            Some(UpdateAction::Remind) => {
+                // Remind me later: ask again on the next launch.
+                let mut s = settings::load();
+                s.remind_later = true;
+                if let Err(e) = settings::save(&s) {
+                    log::warn!("settings save failed: {e}");
+                }
+                self.dialog = None;
+            }
+            Some(UpdateAction::Skip) => {
+                // Skip: never ask again for this version.
+                let mut s = settings::load();
+                s.skip_version = info.version.clone();
+                if let Err(e) = settings::save(&s) {
+                    log::warn!("settings save failed: {e}");
+                }
+                self.dialog = None;
+            }
+            None => {}
+        }
+    }
+}
 
 pub struct App {
     tools: Vec<Box<dyn Tool>>,
@@ -49,6 +339,8 @@ pub struct App {
     themed: bool,
     footer_icons: Option<footer::FooterIcons>,
     twitch: footer::TwitchPoller,
+    /// GitHub Releases update check/dialog/installer.
+    update: UpdateState,
     /// One-shot `Tool::on_ready` dispatch (silent startup banner check).
     ready: bool,
     screenshot: Option<ScreenshotReq>,
@@ -88,6 +380,7 @@ impl App {
             themed: false,
             footer_icons: footer::FooterIcons::new(),
             twitch: footer::TwitchPoller::new(twitch),
+            update: UpdateState::new(),
             ready: false,
             screenshot,
             perf: perf.map(|req| PerfState {
@@ -160,8 +453,11 @@ impl eframe::App for App {
             for tool in &mut self.tools {
                 tool.on_ready(ctx);
             }
+            // One silent update check per launch (6 h cache in settings).
+            self.update.maybe_auto_check();
         }
         self.twitch.drain(ctx);
+        self.update.drain(ctx);
         let now = std::time::Instant::now();
         if let Some(p) = self.perf.as_mut() {
             p.frames += 1;
@@ -272,7 +568,10 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(theme::PAD as i8, 10)),
             )
             .show(ui, |ui| {
-                footer::show(ui, &mut self.footer_icons, &mut self.twitch);
+                if footer::show(ui, &mut self.footer_icons, &mut self.twitch) {
+                    // Version click: force an update check now.
+                    self.update.force_check();
+                }
             });
 
         egui::Panel::left("tools_sidebar")
@@ -320,5 +619,8 @@ impl eframe::App for App {
                         self.tools[self.active].ui(ui);
                     });
             });
+
+        // Update dialog on top of everything (modal, dimmed backdrop).
+        self.update.draw(ui.ctx());
     }
 }

@@ -23,19 +23,23 @@ fn windows_resources() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(&icon);
 
+    // Version comes from the single source of truth: Cargo.toml.
+    let version = env!("CARGO_PKG_VERSION");
+    let (major, minor, patch) = parse_triple(version);
+
     // String-table fields (winresource `set` writes these into StringFileInfo;
     // `set_version_info` only covers the numeric fields).
     res.set("ProductName", "Svarog Tracer");
     res.set("FileDescription", "Svarog Tracer");
     res.set("CompanyName", "Genius Society");
-    res.set("FileVersion", "0.1.0.0");
-    res.set("ProductVersion", "0.1.0.0");
+    res.set("FileVersion", &format!("{version}.0"));
+    res.set("ProductVersion", &format!("{version}.0"));
     res.set("InternalName", "svarog-tracer");
     res.set("OriginalFilename", "svarog-tracer.exe");
 
-    // Numeric VERSIONINFO fields for 0.1.0.0.
+    // Numeric VERSIONINFO fields: MAJOR<<48|MINOR<<32|PATCH<<16|RELEASE.
     use winresource::VersionInfo;
-    let ver = 0x0001_0000u64; // 0.1.0.0 packed as MAJOR<<48|MINOR<<32|PATCH<<16|RELEASE
+    let ver = ((major as u64) << 48) | ((minor as u64) << 32) | ((patch as u64) << 16);
     res.set_version_info(VersionInfo::FILEVERSION, ver);
     res.set_version_info(VersionInfo::PRODUCTVERSION, ver);
     res.set_version_info(VersionInfo::FILEOS, 0x4_0004); // VOS_NT_WINDOWS32
@@ -95,6 +99,18 @@ fn find_rc_exe() -> Option<std::path::PathBuf> {
         }
     }
     best.map(|(_, _, path)| path)
+}
+
+/// Parses `MAJOR.MINOR.PATCH` (extra parts ignored) into three u32 parts,
+/// falling back to zeros for anything unparseable.
+#[cfg(windows)]
+fn parse_triple(version: &str) -> (u32, u32, u32) {
+    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
 }
 
 /// Parses a `10.0.26100.0`-style version directory name into four u32 parts.
