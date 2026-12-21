@@ -39,10 +39,12 @@ const LABEL_FONT: f32 = 12.0;
 const DISCORD_SVG: &[u8] = include_bytes!("../assets/icons/discord.svg");
 const TWITCH_SVG: &[u8] = include_bytes!("../assets/icons/twitch.svg");
 const YOUTUBE_SVG: &[u8] = include_bytes!("../assets/icons/youtube.svg");
+const GLOBE_SVG: &[u8] = include_bytes!("../assets/icons/globe.svg");
 
 pub const DISCORD_URL: &str = "https://discord.com/invite/YqAeBjpbE4";
 pub const TWITCH_URL: &str = "https://twitch.tv/iciet";
 pub const YOUTUBE_URL: &str = "https://www.youtube.com/@iiciet";
+pub const WEBSITE_URL: &str = "https://ci3t.github.io/Svarog-Tracer/";
 
 const CHANNEL: &str = "iciet";
 /// The web client ID Twitch's own site uses; public by design, not a secret.
@@ -116,8 +118,8 @@ fn rasterize(svg: &[u8]) -> Option<ColorImage> {
 /// Embedded icons, rasterized once; `None` when rasterization fails (footer
 /// then shows text links only).
 pub struct FooterIcons {
-    images: [ColorImage; 3],
-    textures: [Option<egui::TextureHandle>; 3],
+    images: [ColorImage; 4],
+    textures: [Option<egui::TextureHandle>; 4],
 }
 
 impl FooterIcons {
@@ -125,8 +127,9 @@ impl FooterIcons {
         let discord = rasterize(DISCORD_SVG)?;
         let twitch = rasterize(TWITCH_SVG)?;
         let youtube = rasterize(YOUTUBE_SVG)?;
+        let globe = rasterize(GLOBE_SVG)?;
         Some(Self {
-            images: [discord, twitch, youtube],
+            images: [discord, twitch, youtube, globe],
             textures: std::array::from_fn(|_| None),
         })
     }
@@ -362,6 +365,8 @@ fn footer_group_width(ui: &Ui, status_text: &str) -> f32 {
         + DOT_PX + ICON_GAP + label_width(ui, status_text)
         + GROUP_GAP
         + icon_seg + label_width(ui, "@iiciet")
+        + GROUP_GAP
+        + icon_seg + label_width(ui, "Svarog Website")
 }
 
 /// The fixed footer bar: never overlaps the page (it is a panel), 36 px.
@@ -374,14 +379,15 @@ pub fn show(ui: &mut Ui, icons: &mut Option<FooterIcons>, poller: &mut TwitchPol
     ui.horizontal(|ui| {
         // Gaps are explicit `add_space` calls so the centring pad is exact.
         ui.spacing_mut().item_spacing.x = 0.0;
-        // Upload the three icon textures once, before touching `ui` mutably.
-        let handles: [Option<egui::TextureHandle>; 3] = {
+        // Upload the icon textures once, before touching `ui` mutably.
+        let handles: [Option<egui::TextureHandle>; 4] = {
             let ctx = ui.ctx();
             match icons.as_mut() {
                 Some(icons) => [
                     Some(icons.texture(ctx, 0)),
                     Some(icons.texture(ctx, 1)),
                     Some(icons.texture(ctx, 2)),
+                    Some(icons.texture(ctx, 3)),
                 ],
                 None => std::array::from_fn(|_| None),
             }
@@ -422,6 +428,8 @@ pub fn show(ui: &mut Ui, icons: &mut Option<FooterIcons>, poller: &mut TwitchPol
         ui.add_space(GROUP_GAP);
 
         footer_link(ui, handles[2].clone(), YOUTUBE_URL, "@iiciet");
+        ui.add_space(GROUP_GAP);
+        footer_link(ui, handles[3].clone(), WEBSITE_URL, "Svarog Website");
 
         // Right edge: version, small and muted; click forces an update check.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -449,7 +457,7 @@ mod tests {
 
     #[test]
     fn embedded_icons_rasterize() {
-        for svg in [DISCORD_SVG, TWITCH_SVG, YOUTUBE_SVG] {
+        for svg in [DISCORD_SVG, TWITCH_SVG, YOUTUBE_SVG, GLOBE_SVG] {
             let img = rasterize(svg).expect("embedded SVG must rasterize");
             assert_eq!(img.size, [16, 16]);
             assert_eq!(img.pixels.len(), 16 * 16);

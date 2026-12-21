@@ -53,6 +53,9 @@ pub struct Settings {
     /// Latest release seen by the last successful check, for the 6 h cache.
     #[serde(default)]
     pub update_cached: Option<CachedRelease>,
+    /// User paused the redeem-codes marquee (pause/play button).
+    #[serde(default)]
+    pub codes_scroll_paused: bool,
 }
 
 fn settings_file() -> Option<PathBuf> {

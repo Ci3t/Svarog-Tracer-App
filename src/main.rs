@@ -5,6 +5,7 @@ mod app;
 mod banners;
 mod cache;
 mod chart;
+mod codes;
 mod config;
 mod discovery;
 mod fetch;

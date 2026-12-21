@@ -63,6 +63,17 @@ pub struct GameConfig {
     /// (HSR `2148` <-> `3148`, WuWa `100046` <-> `200046`); IDs of any other
     /// shape never pair. `None` where the source gives no pairing (Genshin).
     pub pair: Option<(&'static str, &'static str, usize)>,
+    /// Redeem codes source. `None` hides the codes strip (WuWa today).
+    pub codes: Option<CodesSource>,
+}
+
+/// Where a game's redeem codes come from and where [Redeem] opens.
+#[derive(Clone, Copy, Debug)]
+pub struct CodesSource {
+    /// sera.moe endpoint; returns `{"codes":[...]}`.
+    pub api_url: &'static str,
+    /// Official gift page; `{code}` is replaced with the code.
+    pub redeem_url: &'static str,
 }
 
 /// The ID paired with `id` in `game` (character <-> exclusive weapon), or
@@ -109,6 +120,10 @@ const HSR: GameConfig = GameConfig {
     ],
     // Characters `21xx` run next to their light cones `31xx` (samples).
     pair: Some(("21", "31", 2)),
+    codes: Some(CodesSource {
+        api_url: "https://hoyo-codes.seria.moe/codes?game=hkrpg",
+        redeem_url: "https://hsr.hoyoverse.com/gift?code={code}",
+    }),
 };
 
 const GENSHIN: GameConfig = GameConfig {
@@ -145,6 +160,10 @@ const GENSHIN: GameConfig = GameConfig {
     ],
     // paimon.moe exposes no character/weapon pairing.
     pair: None,
+    codes: Some(CodesSource {
+        api_url: "https://hoyo-codes.seria.moe/codes?game=genshin",
+        redeem_url: "https://genshin.hoyoverse.com/en/gift?code={code}",
+    }),
 };
 
 const WUWA: GameConfig = GameConfig {
@@ -177,6 +196,8 @@ const WUWA: GameConfig = GameConfig {
     ],
     // Characters `1000xx` run next to their weapons `2000xx` (samples).
     pair: Some(("1000", "2000", 2)),
+    // wuwatracker exposes no redeem codes: the strip stays hidden.
+    codes: None,
 };
 
 pub fn for_game(game: Game) -> &'static GameConfig {

@@ -19,12 +19,14 @@ use eframe::egui;
 use crate::banners;
 use crate::cache;
 use crate::chart;
+use crate::codes::{self, CodeEntry};
 use crate::config;
 use crate::discovery::{self, CheckAction, CheckDeps, Entry, SavedList};
 use crate::image_source::{self, ResolvedStore};
 use crate::fetch;
 use crate::format::{self, Symbols};
 use crate::model::{self, BannerStats, Game};
+use crate::settings;
 use crate::source;
 use crate::{strategy, theme};
 use crate::tools::Tool;
@@ -345,6 +347,23 @@ pub struct WarpTool {
     auto_check_at: u64,
     /// Kind filter for the banner row, remembered per game (default All).
     banner_filter: HashMap<Game, BannerFilter>,
+    /// Redeem-codes strip (Genshin/HSR): active list, background fetch,
+    /// marquee offset and "Copied" timestamps. Empty for games without a
+    /// codes source (WuWa), which keeps the strip hidden.
+    codes: Vec<CodeEntry>,
+    codes_rx: Option<mpsc::Receiver<Result<Vec<CodeEntry>, String>>>,
+    codes_loading: bool,
+    /// Marquee offset (px) and the instant of the last auto-scroll step.
+    codes_scroll: f32,
+    codes_scroll_last: Option<std::time::Instant>,
+    /// code -> when [Copy] was pressed; shows "Copied" for 1.5 s.
+    codes_copied: HashMap<String, std::time::Instant>,
+    /// User pause for the marquee (pause/play button), persisted in settings.
+    codes_paused: bool,
+    /// Settings read once per session for `codes_paused`.
+    codes_settings_read: bool,
+    /// Epoch seconds before which a failed codes fetch is not retried.
+    codes_retry_at: u64,
 }
 
 /// Kind filter above the banner row: All | Characters | Weapons.
@@ -405,6 +424,15 @@ impl WarpTool {
         custom: HashMap::new(),
         name_cache: cache::load_names(),
         banner_filter: HashMap::new(),
+        codes: Vec::new(),
+        codes_rx: None,
+        codes_loading: false,
+        codes_scroll: 0.0,
+        codes_scroll_last: None,
+        codes_copied: HashMap::new(),
+        codes_paused: false,
+        codes_settings_read: false,
+        codes_retry_at: 0,
         startup_armed: false,
             check: CheckState {
                 running: false,
@@ -1508,6 +1536,13 @@ impl WarpTool {
         let id = self.banner_id.trim().to_string();
         self.loaded = self.store.get(&(game, id)).cloned();
         self.reset_anim();
+        // Codes belong to the game: drop the old list, keep nothing stale.
+        self.codes.clear();
+        self.codes_rx = None;
+        self.codes_loading = false;
+        self.codes_scroll = 0.0;
+        self.codes_scroll_last = None;
+        self.codes_copied.clear();
     }
 
     fn load_cached(&mut self, game: Game, id: &str) {
@@ -1619,8 +1654,304 @@ impl WarpTool {
             .cloned()
     }
 
-    /// Banner title row: "<name> · #id" (falling back to "Banner #id · Game"
-    /// when the source has no name) with the Copy summary button on the
+    /// Keeps the redeem-codes strip fed: cached list when fresh, otherwise a
+    /// single background fetch. 30-minute cache window, 5-minute backoff
+    /// after a failure, never a retry loop. Games without a codes source
+    /// (WuWa) do nothing and keep the strip hidden.
+    fn ensure_codes(&mut self) {
+        let Some(src) = config::for_game(self.selected_game).codes else {
+            return;
+        };
+        if !self.codes.is_empty() || self.codes_loading || self.codes_rx.is_some() {
+            return;
+        }
+        if !self.codes_settings_read {
+            self.codes_paused = settings::load().codes_scroll_paused;
+            self.codes_settings_read = true;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now < self.codes_retry_at {
+            return;
+        }
+        let Some(root) = cache::app_data_dir() else {
+            return;
+        };
+        if let Some(cached) = codes::load_cached(&root, self.selected_game, codes::TTL_SECS) {
+            self.codes = cached;
+            return;
+        }
+        self.codes_loading = true;
+        let (tx, rx) = mpsc::channel();
+        let url = src.api_url.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(codes::fetch(&url));
+        });
+        self.codes_rx = Some(rx);
+    }
+
+    fn drain_codes(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.codes_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(entries)) => {
+                self.codes_loading = false;
+                if !entries.is_empty() {
+                    self.codes = entries;
+                }
+                if let Some(root) = cache::app_data_dir() {
+                    let _ = codes::save(&root, self.selected_game, &self.codes);
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(_reason)) => {
+                // Failed: keep the previous list, back off 5 minutes instead
+                // of retrying in a loop.
+                self.codes_loading = false;
+                self.codes_retry_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() + 300)
+                    .unwrap_or(0);
+            }
+            Err(mpsc::TryRecvError::Empty) => self.codes_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => self.codes_loading = false,
+        }
+    }
+
+    /// "Redeem codes" marquee strip under the banner row (Genshin and HSR
+    /// only). Manual wheel and drag always scroll; the slow left auto-scroll
+    /// pauses on hover, drag, an unfocused window, an off-screen strip or
+    /// the pause button, and repaints at most 30 fps while it runs. Cards
+    /// are custom painted inside a clip so nothing leaks over neighbours.
+    fn codes_strip_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(src) = config::for_game(self.selected_game).codes else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("REDEEM CODES")
+                    .size(11.0)
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            let status = if self.codes_loading {
+                "checking…".to_string()
+            } else if self.codes.is_empty() {
+                "no active codes right now".to_string()
+            } else {
+                format!("{} active", self.codes.len())
+            };
+            ui.label(egui::RichText::new(status).size(11.0).color(theme::MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if self.codes_paused { "Play" } else { "Pause" };
+                if theme::hand(ui.small_button(label)).clicked() {
+                    self.codes_paused = !self.codes_paused;
+                    let mut s = settings::load();
+                    s.codes_scroll_paused = self.codes_paused;
+                    let _ = settings::save(&s);
+                }
+            });
+        });
+        if self.codes.is_empty() {
+            return;
+        }
+        const CARD_W: f32 = 250.0;
+        const GAP_X: f32 = 12.0;
+        const HEIGHT: f32 = 96.0;
+        let n = self.codes.len() as f32;
+        let total = n * CARD_W + (n - 1.0) * GAP_X;
+        let (strip_rect, strip_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), HEIGHT),
+            egui::Sense::drag(),
+        );
+        let mut offset = self.codes_scroll;
+        let wheel = ui.input(|i| i.smooth_scroll_delta.x);
+        if strip_resp.hovered() && wheel != 0.0 {
+            offset -= wheel;
+        }
+        if strip_resp.dragged() {
+            offset -= strip_resp.drag_delta().x;
+        }
+        let span = (total - strip_rect.width()).max(0.0);
+        let focused = ui.input(|i| i.raw.focused);
+        let on_strip = strip_resp.hovered() || strip_resp.dragged();
+        let auto = !self.codes_paused
+            && focused
+            && ui.clip_rect().intersects(strip_rect)
+            && !on_strip
+            && span > 0.0;
+        if auto {
+            let now = std::time::Instant::now();
+            let dt = self
+                .codes_scroll_last
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.0)
+                .min(0.1);
+            offset = codes::scroll_step(offset, total, strip_rect.width(), dt, 20.0);
+            self.codes_scroll_last = Some(now);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        } else {
+            self.codes_scroll_last = None;
+        }
+        let offset = offset.clamp(0.0, span);
+        self.codes_scroll = offset;
+        // "Copied" labels live 1.5 s; repaint only while one is showing.
+        let now = std::time::Instant::now();
+        self.codes_copied
+            .retain(|_, t| now.duration_since(*t).as_secs_f32() < 1.5);
+        if !self.codes_copied.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(strip_rect);
+        let mut copy_click: Option<String> = None;
+        let mut redeem: Option<(String, String)> = None;
+        for (i, entry) in self.codes.iter().enumerate() {
+            let x = strip_rect.min.x + i as f32 * (CARD_W + GAP_X) - offset;
+            if x + CARD_W < strip_rect.min.x || x > strip_rect.max.x {
+                continue;
+            }
+            let r = egui::Rect::from_min_max(
+                egui::pos2(x, strip_rect.min.y),
+                egui::pos2(x + CARD_W, strip_rect.max.y),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(r, egui::CornerRadius::same(theme::R_CARD), theme::CARD);
+            painter.rect_stroke(
+                r,
+                egui::CornerRadius::same(theme::R_CARD),
+                egui::Stroke::new(1.0, theme::BORDER),
+                egui::epaint::StrokeKind::Middle,
+            );
+            let gal_code = ui.fonts_mut(|f| {
+                f.layout(
+                    entry.code.clone(),
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT,
+                    CARD_W - 24.0,
+                )
+            });
+            painter.galley(
+                egui::pos2(r.min.x + 12.0, r.min.y + 10.0),
+                gal_code,
+                egui::Color32::WHITE,
+            );
+            let mut rewards = entry.rewards.clone();
+            if rewards.chars().count() > 44 {
+                rewards = rewards.chars().take(43).collect::<String>() + "…";
+            }
+            let gal_rew = ui.fonts_mut(|f| {
+                f.layout(
+                    rewards,
+                    egui::FontId::proportional(11.0),
+                    theme::MUTED,
+                    CARD_W - 24.0,
+                )
+            });
+            painter.galley(
+                egui::pos2(r.min.x + 12.0, r.min.y + 32.0),
+                gal_rew,
+                egui::Color32::WHITE,
+            );
+            // Buttons only while the card is fully inside the strip, so a
+            // half-scrolled card never shows a clipped control.
+            if r.min.x >= strip_rect.min.x && r.max.x <= strip_rect.max.x {
+                let by = r.max.y - 32.0;
+                let copied = self.codes_copied.contains_key(&entry.code);
+                let copy_rect =
+                    egui::Rect::from_min_size(egui::pos2(r.min.x + 12.0, by), egui::vec2(64.0, 22.0));
+                let copy_resp = theme::hand(ui.interact(
+                    copy_rect,
+                    egui::Id::new(("codes_copy", self.selected_game, i)),
+                    egui::Sense::click(),
+                ));
+                self.paint_chip_button(
+                    ui,
+                    copy_rect,
+                    if copied { "Copied" } else { "Copy" },
+                    copy_resp.hovered(),
+                    copied,
+                );
+                if copy_resp.clicked() {
+                    copy_click = Some(entry.code.clone());
+                }
+                let redeem_rect =
+                    egui::Rect::from_min_size(egui::pos2(r.min.x + 84.0, by), egui::vec2(72.0, 22.0));
+                let redeem_resp = theme::hand(ui.interact(
+                    redeem_rect,
+                    egui::Id::new(("codes_redeem", self.selected_game, i)),
+                    egui::Sense::click(),
+                ));
+                self.paint_chip_button(ui, redeem_rect, "Redeem", redeem_resp.hovered(), false);
+                if redeem_resp.clicked() {
+                    redeem = Some((
+                        entry.code.clone(),
+                        src.redeem_url.replace("{code}", entry.code.trim()),
+                    ));
+                }
+            }
+        }
+        ui.set_clip_rect(prev_clip);
+        if let Some(code) = copy_click {
+            ui.ctx().copy_text(code.clone());
+            self.codes_copied.insert(code, std::time::Instant::now());
+        }
+        if let Some((code, url)) = redeem {
+            ui.ctx().copy_text(code);
+            ui.ctx().open_url(egui::OpenUrl::same_tab(url));
+        }
+    }
+
+    /// One flat chip button inside the codes strip, custom painted so the
+    /// marquee clip covers it completely.
+    fn paint_chip_button(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        text: &str,
+        hovered: bool,
+        accent: bool,
+    ) {
+        let painter = ui.painter();
+        let fill = if accent {
+            theme::ACCENT_TINT
+        } else if hovered {
+            theme::CARD_HOVER
+        } else {
+            theme::CARD
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(theme::R_CHIP), fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(theme::R_CHIP),
+            egui::Stroke::new(
+                1.0,
+                if accent { theme::ACCENT_BORDER } else { theme::BORDER },
+            ),
+            egui::epaint::StrokeKind::Middle,
+        );
+        let color = if accent { theme::ACCENT } else { theme::TEXT };
+        let galley = ui.fonts_mut(|f| {
+            f.layout(
+                text.to_string(),
+                egui::FontId::proportional(11.0),
+                color,
+                rect.width(),
+            )
+        });
+        painter.galley(
+            egui::pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            egui::Color32::WHITE,
+        );
+    }
+
     /// right. Copy still copies exactly `loaded.summary` — the same string
     /// as before the redesign.
     fn show_header(&self, ui: &mut egui::Ui) {
@@ -2069,6 +2400,8 @@ impl Tool for WarpTool {
         self.ensure_sidebar_images();
         self.drain_images(ctx);
         self.drain_check(ctx);
+        self.ensure_codes();
+        self.drain_codes(ctx);
         if std::mem::take(&mut self.startup_armed) {
             self.start_check(ctx, self.selected_game, false);
         }
@@ -2311,6 +2644,8 @@ impl Tool for WarpTool {
             ui.add_space(4.0);
         }
         self.show_banner_cards(ui);
+        ui.add_space(theme::GAP);
+        self.codes_strip_ui(ui);
         ui.add_space(theme::GAP);
         self.show_header(ui);
         ui.add_space(theme::GAP);
