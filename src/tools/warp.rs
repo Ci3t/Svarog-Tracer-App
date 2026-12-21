@@ -29,7 +29,7 @@ use crate::model::{self, BannerStats, Game};
 use crate::pool;
 use crate::settings;
 use crate::source;
-use crate::{strategy, theme};
+use crate::{own_data, strategy, theme};
 use crate::tools::Tool;
 
 /// One background fetch reply. `seq` ties it to the request that spawned it.
@@ -337,6 +337,15 @@ pub struct WarpTool {
     /// Per-widget hover highlight animation (key -> state), eased over
     /// `theme::HOVER_MS`; repaints only while a transition is in flight.
     hover_anims: HashMap<String, theme::HoverAnim>,
+    /// User pity state for the currently viewed banner (`pity.json`);
+    /// reloaded whenever the viewed `(game, id)` changes.
+    own_pity: Option<own_data::PityState>,
+    /// Manual pity editor draft; `Some` while the editor is open.
+    pity_edit: Option<own_data::PityState>,
+    /// Last local-log scan report for the current banner.
+    pity_scan: Option<own_data::ScanReport>,
+    /// `(game, banner_key)` whose pity is shown; guards stale updates.
+    pity_view_key: Option<String>,
     /// Cached strategy chip widths/height per step signature.
     strategy_measure: Option<(String, Vec<f32>, f32)>,
     /// Saved banner lists per game (disk-backed; seeded from the static TS
@@ -443,6 +452,10 @@ impl WarpTool {
             anim_start: None,
             chart_cache: chart::Cache::new(),
             hover_anims: HashMap::new(),
+            own_pity: None,
+            pity_edit: None,
+            pity_scan: None,
+            pity_view_key: None,
             strategy_measure: None,
         banner_lists: HashMap::new(),
         resolved: ResolvedStore::load(),
@@ -2286,20 +2299,203 @@ impl WarpTool {
         (widths, h + 12.0)
     }
 
+    /// User pity header + next-move advisor, directly above PULL STRATEGY.
+    /// Read-only: local game-log scan plus manual entry. Tokens from
+    /// imported URLs never reach the UI text, only the redacted form.
+    fn show_own_pity(&mut self, ui: &mut egui::Ui, steps: &[strategy::Step]) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let game = loaded.stats.game;
+        let id = loaded.id.clone();
+        let hard5 = loaded.stats.pity_window().hard_pity;
+        let key = own_data::pity_key(game, &id);
+        if self.pity_view_key.as_deref() != Some(key.as_str()) {
+            self.pity_view_key = Some(key);
+            self.own_pity = own_data::get_pity(game, &id);
+            self.pity_edit = None;
+            self.pity_scan = None;
+        }
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(theme::R_CARD)
+            .inner_margin(theme::CARD_PAD)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Your pity").strong().color(theme::TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::hand(ui.small_button("Scan local logs")).clicked() {
+                            self.pity_scan = Some(own_data::scan(game));
+                        }
+                        let edit_open = self.pity_edit.is_some();
+                        let label = if edit_open { "Close editor" } else { "Set manually" };
+                        if theme::hand(ui.small_button(label)).clicked() {
+                            self.pity_edit = if edit_open {
+                                None
+                            } else {
+                                Some(self.pity_edit.clone().unwrap_or(own_data::PityState {
+                                    hard_pity_5: hard5,
+                                    ..Default::default()
+                                }))
+                            };
+                        }
+                    });
+                });
+                match self.own_pity.clone() {
+                    Some(state) => {
+                        let (five, four) = own_data::pity_line(&state);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(five).strong().size(18.0).color(theme::TEXT),
+                            );
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new(four)
+                                    .strong()
+                                    .size(18.0)
+                                    .color(if state.pity_4.is_some() {
+                                        theme::TEXT
+                                    } else {
+                                        theme::MUTED
+                                    }),
+                            );
+                            for tag in own_data::guarantee_tags(&state) {
+                                ui.label(egui::RichText::new(tag).color(theme::ACCENT));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(own_data::updated_ago(&state))
+                                            .color(theme::MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Next move: {}",
+                                    own_data::next_move(state.pity_5, state.hard_pity_5, steps)
+                                ))
+                                .color(theme::TEXT),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    None => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "No pity tracked for this banner yet — scan your local game logs or set it manually.",
+                                )
+                                .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                if let Some(draft) = self.pity_edit.clone() {
+                    ui.add_space(6.0);
+                    let mut draft = draft;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("5★ pity").color(theme::MUTED));
+                        ui.add(egui::DragValue::new(&mut draft.pity_5).range(0..=hard5));
+                        let mut four = draft.pity_4.is_some();
+                        if ui.checkbox(&mut four, "track 4★").changed() {
+                            draft.pity_4 = if four { draft.pity_4.or(Some(0)) } else { None };
+                        }
+                        if let Some(p4) = draft.pity_4.as_mut() {
+                            ui.add(egui::DragValue::new(p4).range(0..=draft.hard_pity_4));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut g5 = draft.guaranteed_5 == Some(true);
+                        if ui.checkbox(&mut g5, "5★ guaranteed").changed() {
+                            draft.guaranteed_5 = if g5 { Some(true) } else { None };
+                        }
+                        let mut g4 = draft.guaranteed_4 == Some(true);
+                        if ui.checkbox(&mut g4, "4★ guaranteed").changed() {
+                            draft.guaranteed_4 = if g4 { Some(true) } else { None };
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if theme::hand(ui.button("Save")).clicked() {
+                            let mut state = draft.clone();
+                            state.hard_pity_5 = hard5;
+                            state.source = "manual".to_owned();
+                            match own_data::set_pity(game, &id, state.clone()) {
+                                Ok(()) => {
+                                    self.own_pity = Some(state);
+                                    self.pity_edit = None;
+                                }
+                                Err(e) => self.error = Some(e),
+                            }
+                        }
+                        if theme::hand(ui.button("Cancel")).clicked() {
+                            self.pity_edit = None;
+                        }
+                    });
+                }
+                if let Some(report) = self.pity_scan.clone() {
+                    ui.add_space(6.0);
+                    for note in &report.notes {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(note).color(theme::MUTED)).wrap(),
+                        );
+                    }
+                    for found in &report.found {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(own_data::redact_url(&found.url))
+                                    .monospace()
+                                    .color(theme::TEXT),
+                            );
+                            if !found.allowed {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "host/path outside allowlist — not offered",
+                                    )
+                                    .color(theme::MUTED),
+                                );
+                            }
+                            if theme::hand(ui.small_button("Open in browser")).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::same_tab(found.url.clone()));
+                            }
+                            if theme::hand(ui.small_button("Copy URL")).clicked() {
+                                ui.ctx().copy_text(found.url.clone());
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(format!("from {}", found.path.display()))
+                                .color(theme::MUTED),
+                        );
+                    }
+                    if report.found.is_empty() && report.notes.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Nothing usable in the local game logs.")
+                                .color(theme::MUTED),
+                        );
+                    }
+                }
+            });
+    }
+
     /// PULL STRATEGY card, ported from the TS `pullStrategy` useMemo
     /// (WarpAnalyzer.tsx:476-521). Hidden entirely when there are no steps.
     /// Card and chips are allocated manually: a `Frame` scope reports its
     /// full desired width, which would widen the page's scroll content and
     /// push every later widget (including the chart) past the viewport.
-    fn show_strategy(&mut self, ui: &mut egui::Ui, peaks: &[(u32, f64)], cutoff: u32) {
-        let steps = strategy::steps(peaks, cutoff);
+    fn show_strategy(&mut self, ui: &mut egui::Ui, steps: &[strategy::Step]) {
         if steps.is_empty() {
             return;
         }
         let elapsed = self.anim_elapsed_ms();
         let avail = ui.available_width();
         let inner = avail - 2.0 * theme::PAD;
-        let (widths, chip_h) = self.measure_chips(ui.ctx(), &steps);
+        let (widths, chip_h) = self.measure_chips(ui.ctx(), steps);
         // Greedy wrap of chips into rows at the available width.
         let mut rows: Vec<Vec<usize>> = Vec::new();
         let mut row: Vec<usize> = Vec::new();
@@ -2825,9 +3021,10 @@ impl Tool for WarpTool {
         if let Some(loaded) = self.loaded.as_ref() {
             let cards = self.card_specs(loaded);
             self.show_cards(ui, &cards);
-            // PULL STRATEGY sits directly below the stat cards (spec order).
-            // It needs the histogram, so it hides with it in the fallback.
-            if loaded.stats.histogram_available {
+            // User pity + next-move advisor sit above PULL STRATEGY (spec
+            // order). The advisor reads the steps, so compute them once.
+            // Both need the histogram, so they hide with it in the fallback.
+            let steps = if loaded.stats.histogram_available {
                 let window = loaded.stats.pity_window();
                 let cutoff = if loaded.stats.game == Game::WuWa {
                     window.hard_pity
@@ -2836,8 +3033,12 @@ impl Tool for WarpTool {
                 };
                 let peaks = model::detect_lucky_peaks(&loaded.stats);
                 let pairs: Vec<(u32, f64)> = peaks.iter().map(|p| (p.roll, p.chance)).collect();
-                self.show_strategy(ui, &pairs, cutoff);
-            }
+                strategy::steps(&pairs, cutoff)
+            } else {
+                Vec::new()
+            };
+            self.show_own_pity(ui, &steps);
+            self.show_strategy(ui, &steps);
         }
         ui.add_space(theme::GAP);
         self.show_charts(ui);
