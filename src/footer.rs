@@ -24,8 +24,6 @@ use crate::theme;
 pub const FOOTER_H: f32 = 36.0;
 
 const ICON_PX: u32 = 16;
-/// Simple Icons viewBox is 24x24.
-const ICON_SCALE: f32 = ICON_PX as f32 / 24.0;
 /// Gap between a link's icon and its label, and between the status dot and
 /// its text.
 const ICON_GAP: f32 = 6.0;
@@ -36,10 +34,12 @@ const DOT_PX: f32 = 8.0;
 /// Every footer label uses the same size (rule 2: same font size).
 const LABEL_FONT: f32 = 12.0;
 
-const DISCORD_SVG: &[u8] = include_bytes!("../assets/icons/discord.svg");
-const TWITCH_SVG: &[u8] = include_bytes!("../assets/icons/twitch.svg");
-const YOUTUBE_SVG: &[u8] = include_bytes!("../assets/icons/youtube.svg");
-const GLOBE_SVG: &[u8] = include_bytes!("../assets/icons/globe.svg");
+// Rasterized at build time (build.rs) so the runtime carries no SVG
+// engine: the exe embeds 16 px PNGs instead of resvg + usvg.
+const DISCORD_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/footer_discord.png"));
+const TWITCH_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/footer_twitch.png"));
+const YOUTUBE_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/footer_youtube.png"));
+const GLOBE_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/footer_globe.png"));
 
 pub const DISCORD_URL: &str = "https://discord.com/invite/YqAeBjpbE4";
 pub const TWITCH_URL: &str = "https://twitch.tv/iciet";
@@ -70,45 +70,23 @@ pub enum TwitchState {
     Unknown,
 }
 
-/// Rasterize an embedded Simple Icons SVG into a premultiplied RGBA image.
-/// `None` only for a broken SVG, which the unit tests rule out.
-fn rasterize(svg: &[u8]) -> Option<ColorImage> {
-    let tree = resvg::usvg::Tree::from_data(
-        svg,
-        &resvg::usvg::Options::default(),
-        &resvg::usvg::Resolvers::default(),
-    )
-    .ok()?;
-    let mut buf = vec![0u8; (ICON_PX * ICON_PX * 4) as usize];
-    let mut pixmap = resvg::tiny_skia::PixmapMut::from_bytes(&mut buf, ICON_PX, ICON_PX)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(ICON_SCALE, ICON_SCALE),
-        &mut pixmap,
-    );
-    // Simple Icons paths carry no fill, so resvg paints them black; recolor
-    // every covered pixel to the muted link color so they show on the dark bar.
-    let (mr, mg, mb) = (
-        theme::MUTED.r() as u32,
-        theme::MUTED.g() as u32,
-        theme::MUTED.b() as u32,
-    );
+/// Decode a build-time rendered footer icon PNG into an RGBA image. The
+/// PNGs already carry the muted link color (build.rs recolors them); `None`
+/// only for a broken asset, which the unit tests rule out.
+fn decode_icon(png: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(png).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
     Some(ColorImage {
-        size: [ICON_PX as usize, ICON_PX as usize],
+        size: [width as usize, height as usize],
         source_size: egui::vec2(24.0, 24.0),
-        pixels: buf
+        pixels: rgba
             .chunks_exact(4)
             .map(|c| {
-                let a = c[3] as u32;
-                if a == 0 {
+                if c[3] == 0 {
                     egui::Color32::TRANSPARENT
                 } else {
-                    egui::Color32::from_rgba_premultiplied(
-                        (mr * a / 255) as u8,
-                        (mg * a / 255) as u8,
-                        (mb * a / 255) as u8,
-                        a as u8,
-                    )
+                    egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
                 }
             })
             .collect(),
@@ -124,10 +102,10 @@ pub struct FooterIcons {
 
 impl FooterIcons {
     pub fn new() -> Option<Self> {
-        let discord = rasterize(DISCORD_SVG)?;
-        let twitch = rasterize(TWITCH_SVG)?;
-        let youtube = rasterize(YOUTUBE_SVG)?;
-        let globe = rasterize(GLOBE_SVG)?;
+        let discord = decode_icon(DISCORD_PNG)?;
+        let twitch = decode_icon(TWITCH_PNG)?;
+        let youtube = decode_icon(YOUTUBE_PNG)?;
+        let globe = decode_icon(GLOBE_PNG)?;
         Some(Self {
             images: [discord, twitch, youtube, globe],
             textures: std::array::from_fn(|_| None),
@@ -262,7 +240,7 @@ impl TwitchPoller {
 
     fn spawn(&mut self) {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let state = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch_status))
                 .unwrap_or(TwitchState::Unknown);
             let _ = tx.send(state);
@@ -456,9 +434,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_icons_rasterize() {
-        for svg in [DISCORD_SVG, TWITCH_SVG, YOUTUBE_SVG, GLOBE_SVG] {
-            let img = rasterize(svg).expect("embedded SVG must rasterize");
+    fn embedded_icons_decode() {
+        for png in [DISCORD_PNG, TWITCH_PNG, YOUTUBE_PNG, GLOBE_PNG] {
+            let img = decode_icon(png).expect("build-time icon PNG must decode");
             assert_eq!(img.size, [16, 16]);
             assert_eq!(img.pixels.len(), 16 * 16);
             assert!(

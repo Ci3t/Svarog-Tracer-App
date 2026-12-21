@@ -10,7 +10,6 @@ egui = "0.35.0"
 image = { version = "0.25.10", features = ["webp"] }
 log = "0.4.35"
 regex = "1.13.2"
-resvg = { version = "0.51.0", default-features = false }
 semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,8 +23,20 @@ zip = "9.10.0"
 mock-updater = []
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = true
+# panic = "abort" deliberately NOT set: background workers convert panics
+# into readable error replies via catch_unwind (fetch, discovery, image
+# resolve, Twitch poll, pool net). abort would turn any of those into a
+# full app crash. The panic hook still logs to crash.log either way.
+
+[build-dependencies]
+# Footer icons are rasterized here at build time (build.rs) so the runtime
+# exe carries no SVG engine.
+resvg = { version = "0.51.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

@@ -13,6 +13,7 @@ mod footer;
 mod format;
 mod image_source;
 mod model;
+mod pool;
 mod settings;
 mod source;
 mod strategy;
@@ -123,7 +124,7 @@ fn parse_perf_args() -> Option<app::PerfReq> {
 }
 
 /// Task 1: every panic (UI thread or worker) is appended to
-/// `warp-analyzer/crash.log` in the local app-data dir before the default
+/// `svarog-tracer/crash.log` in the local app-data dir before the default
 /// handler prints it, so crashes survive a closed console.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {

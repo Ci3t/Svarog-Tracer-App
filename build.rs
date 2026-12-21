@@ -9,8 +9,89 @@
 //! build, so the app still compiles on machines without the SDK.
 
 fn main() {
+    prerender_footer_icons();
+
     #[cfg(windows)]
     windows_resources();
+}
+
+/// Rasterizes the Simple Icons SVGs (assets/icons/*.svg) into 16 px PNGs in
+/// OUT_DIR, recolored to the footer's muted link color, so the runtime does
+/// not need an SVG engine (resvg/usvg removed from dependencies).
+///
+/// Visual output replicates the previous runtime rasterizer exactly:
+/// 24x24 source viewport scaled to 16 px (ICON_SCALE = 16/24 in footer.rs),
+/// solid fill #A19C98 (theme::MUTED — keep in sync), premultiplied alpha.
+fn prerender_footer_icons() {
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".to_owned());
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
+    let (mr, mg, mb) = (0xA1u32, 0x9Cu32, 0x98u32); // theme::MUTED
+
+    for (name, file) in [
+        ("discord", "discord.svg"),
+        ("twitch", "twitch.svg"),
+        ("youtube", "youtube.svg"),
+        ("globe", "globe.svg"),
+    ] {
+        let src = format!("{}/assets/icons/{}", manifest.replace('\\', "/"), file);
+        let svg = match std::fs::read(&src) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("cargo:warning=footer icon {src} unreadable: {e}");
+                continue;
+            }
+        };
+        let tree = match resvg::usvg::Tree::from_data(
+            &svg,
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        ) {
+            Ok(tree) => tree,
+            Err(e) => {
+                println!("cargo:warning=footer icon {src} failed to parse: {e}");
+                continue;
+            }
+        };
+        let px = 16u32;
+        let scale = px as f32 / 24.0;
+        let mut buf = vec![0u8; (px * px * 4) as usize];
+        let Some(mut pixmap) = resvg::tiny_skia::PixmapMut::from_bytes(&mut buf, px, px) else {
+            println!("cargo:warning=footer icon {src}: bad buffer size");
+            continue;
+        };
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap,
+        );
+        // Recolor covered pixels to MUTED (Simple Icons paths carry no fill).
+        for c in buf.chunks_exact_mut(4) {
+            let a = c[3] as u32;
+            c[0] = (mr * a / 255) as u8;
+            c[1] = (mg * a / 255) as u8;
+            c[2] = (mb * a / 255) as u8;
+        }
+        if let Some(img) = image::RgbaImage::from_raw(px, px, buf) {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let enc = image::codecs::png::PngEncoder::new(&mut cursor);
+            match image::ImageEncoder::write_image(
+                enc,
+                img.as_raw(),
+                px,
+                px,
+                image::ExtendedColorType::Rgba8,
+            ) {
+                Ok(()) => {
+                    let dst = format!("{}/footer_{}.png", out_dir, name);
+                    if let Err(e) = std::fs::write(&dst, cursor.into_inner()) {
+                        println!("cargo:warning=could not write {dst}: {e}");
+                    }
+                }
+                Err(e) => println!("cargo:warning=could not encode footer icon {src}: {e}"),
+            }
+        }
+    }
+    println!("cargo:rerun-if-changed=assets/icons/");
 }
 
 #[cfg(windows)]

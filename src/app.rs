@@ -136,7 +136,7 @@ impl UpdateState {
     fn spawn_check(&mut self) {
         self.checking = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let result = crate::fetch::get(&updater::latest_api_url())
                 .map_err(|e| e.to_string())
                 .and_then(|json| {
@@ -178,6 +178,8 @@ impl UpdateState {
         let tx = self.tx.clone();
         let zip_url = info.zip_url.clone();
         let sha_url = info.sha_url.clone();
+        // Deliberately NOT on the pool: a multi-minute download with progress
+        // reporting must never block the two pool workers that serve fetches.
         std::thread::spawn(move || {
             let result = updater::download_and_verify(&zip_url, &sha_url, |done, total| {
                 let _ = tx.send(UpdateMsg::Progress(done, total));
@@ -490,6 +492,11 @@ impl eframe::App for App {
                     tool.on_screenshot_request(*game, id);
                 }
             }
+            // Measurement mode only: keep a low-rate tick alive so the
+            // `now >= p.end` check above runs even after the app would
+            // otherwise go idle (repaint-on-demand), letting it self-close.
+            // Production builds never take this path, so idle CPU stays ~0.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         // Frame 1: load the cached view synchronously, BEFORE the tools'
         // logic, so the silent startup check arms against the requested

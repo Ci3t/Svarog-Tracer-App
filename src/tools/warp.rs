@@ -26,6 +26,7 @@ use crate::image_source::{self, ResolvedStore};
 use crate::fetch;
 use crate::format::{self, Symbols};
 use crate::model::{self, BannerStats, Game};
+use crate::pool;
 use crate::settings;
 use crate::source;
 use crate::{strategy, theme};
@@ -115,8 +116,23 @@ enum ImageMsg {
 
 /// Decode PNG/WebP bytes into an RGBA `ColorImage` (egui 0.35 has no built-in
 /// decoder; the `image` crate does the work, webp feature enabled).
+///
+/// Large images are downscaled to `MAX_TEX_PX` on the worker thread: the
+/// biggest surface a banner image draws on is the ~110 px card box, so a
+/// full-size splash texture would waste memory and upload time for nothing.
+/// Aspect ratio is kept (the cover-crop UVs handle the rest).
+const MAX_TEX_PX: u32 = 256;
+
 fn decode_rgba(bytes: &[u8]) -> Option<egui::ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > MAX_TEX_PX {
+        let scale = MAX_TEX_PX as f64 / img.width().max(img.height()) as f64;
+        let w = ((img.width() as f64 * scale).round() as u32).max(1);
+        let h = ((img.height() as f64 * scale).round() as u32).max(1);
+        img.resize(w, h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
     let rgba = img.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
@@ -528,7 +544,7 @@ impl WarpTool {
         self.loading = true;
         self.error = None;
         self.fetch_rx = Some(rx);
-        std::thread::spawn(move || {
+        pool::spawn(move || {
             // catch_unwind: a worker panic becomes a readable error reply
             // instead of a dead thread the UI would have to guess about.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -723,7 +739,7 @@ impl WarpTool {
         let tx = self.image_tx.clone();
         // Own the id so the worker thread satisfies the 'static bound.
         let id = id.to_string();
-        std::thread::spawn(move || {
+        pool::spawn(move || {
             let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let raw = cache::load(game, &id);
                 // Score candidate URLs by the banner's real name when the page
@@ -872,7 +888,7 @@ impl WarpTool {
             urls.extend(fallback.flatten());
             let referer = image_source::origin(game);
             let tx = self.image_tx.clone();
-            std::thread::spawn(move || {
+            pool::spawn(move || {
                 for url in &urls {
                     if let Ok(body) = fetch::get_image(url, Some(referer))
                         && let Some(color) = decode_rgba(&body.bytes)
@@ -1315,7 +1331,7 @@ impl WarpTool {
         self.check.rx = Some(rx);
         let mut store = self.resolved.clone();
         let no_manifest = self.no_manifest;
-        std::thread::spawn(move || {
+        pool::spawn(move || {
             // catch_unwind: a worker panic becomes a Blocked reply, never a
             // dead thread the UI would have to guess about.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1686,7 +1702,7 @@ impl WarpTool {
         self.codes_loading = true;
         let (tx, rx) = mpsc::channel();
         let url = src.api_url.to_string();
-        std::thread::spawn(move || {
+        pool::spawn(move || {
             let _ = tx.send(codes::fetch(&url));
         });
         self.codes_rx = Some(rx);
