@@ -431,8 +431,15 @@ fn probe_check(
                 // 429/403/transport: the whole check stops, caller backs off.
                 Err(err) => return Err(err.to_string()),
             };
-            // Exists AND parses: anything else is a miss.
-            if (deps.parse)(game, &id, &raw).is_err() {
+            // Exists AND parses: anything else is a miss. WuWa exception: the
+            // site stopped server-rendering the histogram (Dec-2025), so a
+            // real banner page (og:title) is accepted even without stats — the
+            // card keeps the row current with name + image, and opening it
+            // explains the site change. A page that is not a banner at all
+            // (no og:title) is still a miss, so the series ends correctly.
+            let accepted = (deps.parse)(game, &id, &raw).is_ok()
+                || (game == Game::WuWa && crate::source::wuwa::og_title(&raw).is_some());
+            if !accepted {
                 break;
             }
             let (name, image_url) = match static_map.get(&id) {
@@ -884,7 +891,8 @@ mod tests {
                 })
             }
         };
-        // Parse fails -> miss -> series ends, nothing accepted.
+        // Not a banner page (no og:title) and it does not parse -> miss ->
+        // series ends, nothing accepted.
         let bad_parse = |_g: Game, _id: &str, _raw: &str| Err("no data".to_string());
         let deps = CheckDeps {
             fetch: &fetch,
@@ -896,6 +904,42 @@ mod tests {
         let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
         assert!(found.is_empty());
+    }
+
+    /// Dec-2025 site update: the page exists and carries the banner og:title,
+    /// but the histogram is gone, so the parser fails. The probe must still
+    /// accept it (name + image keep the row current); opening the card then
+    /// shows the site-change message instead of a bare parse failure.
+    #[test]
+    fn run_check_wuwa_accepts_banner_page_without_stats() {
+        let list = wuwa_list(&["100045"]);
+        let fetch = |url: &str| -> Result<String, fetch::FetchError> {
+            if url.ends_with("100046") {
+                Ok(
+                    r#"<html><head><meta property="og:title" content="Fresh Banner 100046 | Global Statistics | WuWa Tracker"/></head></html>"#
+                        .to_string(),
+                )
+            } else {
+                Err(fetch::FetchError::Http {
+                    code: 404,
+                    url: url.to_string(),
+                })
+            }
+        };
+        // The real parser would fail here (no histogram in the page).
+        let bad_parse = |_g: Game, _id: &str, _raw: &str| Err("no histogram".to_string());
+        let deps = CheckDeps {
+            fetch: &fetch,
+            parse: &bad_parse,
+            wait: &|_| {},
+            verify: &|_| Ok(()),
+            no_manifest: false,
+        };
+        let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
+            .expect("check ok");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "100046");
+        assert_eq!(found[0].name, "Fresh Banner 100046");
     }
 
     #[test]

@@ -291,6 +291,17 @@ pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
             chance: stats.chance,
             items: stats.items,
         }),
+        // The page is a real banner page (og:title present) but carries no
+        // histogram: wuwatracker.com stopped server-rendering the pity stats
+        // (Dec-2025 site update, the chart component now loads them via RPC).
+        // Say exactly that; the generic "all strategies failed" reads like an
+        // app bug and is misleading for every banner.
+        None if og_title(raw).is_some() => Err(
+            "wuwatracker.com no longer serves the pity histogram in the page \
+             (the site was updated to load it interactively), so WuWa stats \
+             cannot be fetched directly right now."
+                .to_string(),
+        ),
         None => Err(
             "WuWa: could not extract the pity histogram from wuwatracker.com HTML \
              (all parser strategies failed)"
@@ -454,5 +465,23 @@ mod tests {
         let err = parse("100038", "<html><body>Access denied</body></html>").unwrap_err();
         assert!(err.contains("WuWa:"), "{err}");
         assert!(err.contains("all parser strategies failed"), "{err}");
+    }
+
+    /// A real banner page after the Dec-2025 site update: og:title present,
+    /// chart labels as i18n strings, but no histogram anywhere. The error must
+    /// name the site change, not the generic "all strategies failed".
+    #[test]
+    fn site_change_page_reports_the_site_update() {
+        let html = r#"<html><head>
+<meta property="og:title" content="Aem Skill Issue | Global Statistics | WuWa Tracker"/>
+<meta property="og:image" content="https://wuwatracker.com/img/og/tracker-stats.png"/>
+</head><body><script>self.__next_f.push([1,"..."])</script>
+<span>rarity_pulls_per_pity</span></body></html>"#;
+        let err = parse("100046", html).unwrap_err();
+        assert!(err.contains("no longer serves the pity histogram"), "{err}");
+        assert!(err.contains("site was updated"), "{err}");
+        // The generic wording must NOT appear: this is a known site change,
+        // not a parser regression.
+        assert!(!err.contains("all parser strategies failed"), "{err}");
     }
 }
