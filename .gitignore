@@ -1,0 +1,27 @@
+# Build artifacts
+/target
+
+# Local screenshots and capture output
+/shots
+/screenshots
+
+# Browser network captures (contain cookies and tokens)
+/samples/har/
+
+# Local-only notes and working docs
+/AGENTS.md
+/NOTES.md
+/STATUS.md
+/BANNER_CHECK.md
+/DECISIONS.md
+/BLOCKED.md
+/resolved-images.json
+
+# Reference TypeScript (read-only upstream copy) and local dev tooling
+/reference/
+/scripts/
+/examples/
+
+# Secrets and logs
+.env
+*.log

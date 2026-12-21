@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $zip = "svarog-tracer-v$version-windows-x64.zip"
+          Copy-Item target/release/svarog-tracer.exe svarog-tracer.exe
+          Compress-Archive -Path svarog-tracer.exe -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -NoNewline
+
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $zip = "svarog-tracer-v$version-windows-x64.zip"
+          gh release create "$env:GITHUB_REF_NAME" $zip "$zip.sha256" `
+            --title "Svarog Tracer v$version" `
+            --generate-notes
