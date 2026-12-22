@@ -2966,6 +2966,127 @@ fn ago(d: std::time::Duration) -> String {
     }
 }
 
+impl WarpTool {
+    /// The "Cached" section: one row per cached (game, id).
+    fn cached_rows(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.strong("Cached");
+        if self.cached.is_empty() {
+            ui.weak("none yet");
+        }
+        // Same visual language as the current-banner cards: rounded thin
+        // border, hover lift + glow, crimson border on the selected entry,
+        // image box right (cover crop) or gradient placeholder.
+        for (game, id) in self.cached.clone() {
+            let selected_row = game == self.selected_game && self.banner_id == id;
+            // Name on the first line, "<game> #id" underneath - never a bare
+            // "#id". The name comes from the saved list / custom card (filled
+            // in by the source lookup); a tidy type label is the fallback.
+            let name = self.name_for(game, &id).unwrap_or_else(|| {
+                discovery::fallback_label(discovery::kind_for_id(game, &id)).to_string()
+            });
+            // At most two lines, ellipsised by the layouter; full name on hover.
+            let text_w = ui.available_width() - 52.0;
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 2,
+                break_anywhere: true,
+                overflow_character: Some('\u{2026}'),
+            };
+            job.append(
+                &name,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.0),
+                    color: theme::TEXT,
+                    ..Default::default()
+                },
+            );
+            let gal_name = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            let gal_id = ui.ctx().fonts_mut(|f| {
+                f.layout(
+                    format!("{} #{}", game.label(), id),
+                    egui::FontId::proportional(10.0),
+                    theme::MUTED,
+                    text_w,
+                )
+            });
+            let row_box_h = (12.0 + gal_name.size().y + gal_id.size().y + 4.0).max(44.0);
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_box_h),
+                egui::Sense::click(),
+            );
+            let response = theme::hand(response.on_hover_text(name));
+            let hovered = response.hovered();
+            let ht = self.hover_t(ui, &format!("row:{}:{}", game.label(), id), hovered);
+            let lift = theme::LIFT * ht;
+            let r = egui::Rect::from_min_max(
+                rect.min - egui::vec2(0.0, lift),
+                rect.max - egui::vec2(0.0, lift),
+            );
+            let painter = ui.painter();
+            let radius = egui::CornerRadius::same(theme::R_CHIP);
+            if ht > 0.0 {
+                painter.rect_filled(
+                    r.expand(2.0),
+                    egui::CornerRadius::same(theme::R_CHIP + 2),
+                    theme::tint(theme::ACCENT, (30.0 * ht) as u8),
+                );
+            }
+            painter.rect_filled(
+                r,
+                radius,
+                theme::CARD.lerp_to_gamma(theme::CARD_HOVER, ht),
+            );
+            painter.rect_stroke(
+                r,
+                radius,
+                egui::Stroke::new(1.0, if selected_row { theme::ACCENT } else { theme::BORDER }),
+                egui::epaint::StrokeKind::Middle,
+            );
+            if selected_row {
+                let dot = egui::pos2(r.max.x - 9.0, r.max.y - 9.0);
+                painter.circle_filled(dot, 3.5, theme::ACCENT);
+                painter.circle_stroke(dot, 3.5, egui::Stroke::new(1.5, theme::BG));
+            }
+            let inner = r.shrink(6.0);
+            let img = egui::Rect::from_min_max(
+                egui::pos2(inner.max.x - 32.0, inner.min.y),
+                egui::pos2(inner.max.x, inner.max.y),
+            );
+            let key = banners::cache_key(&id);
+            match self.img_textures.get(&key) {
+                Some(tex) => {
+                    let tex_size = self
+                        .img_sizes
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| egui::vec2(1.0, 1.0));
+                    let uv = cover_uv(tex_size, egui::vec2(img.width(), img.height()));
+                    painter.image(tex.id(), img, uv, egui::Color32::WHITE);
+                }
+                None => gradient_bands(painter, img, theme::CARD_HOVER, theme::BG),
+            }
+            let name_h = gal_name.size().y;
+            let row_h = name_h + gal_id.size().y + 2.0;
+            let top = inner.center().y - row_h / 2.0;
+            painter.galley(egui::pos2(inner.left(), top), gal_name, theme::TEXT);
+            painter.galley(
+                egui::pos2(inner.left(), top + name_h + 2.0),
+                gal_id,
+                theme::MUTED,
+            );
+            if response.clicked() {
+                self.load_cached(game, &id);
+            }
+            ui.add_space(6.0);
+        }
+    }
+}
+
 impl Tool for WarpTool {
     fn label(&self) -> &'static str {
         "Warp Analyzer"
@@ -3066,109 +3187,13 @@ impl Tool for WarpTool {
             });
             ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.strong("Cached");
-        if self.cached.is_empty() {
-            ui.weak("none yet");
-        }
-        // Same visual language as the current-banner cards: rounded thin
-        // border, hover lift + glow, crimson border on the selected entry,
-        // image box right (cover crop) or gradient placeholder.
-        for (game, id) in self.cached.clone() {
-            let selected_row = game == self.selected_game && self.banner_id == id;
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 44.0),
-                egui::Sense::click(),
-            );
-            let response = theme::hand(response);
-            let hovered = response.hovered();
-            let ht = self.hover_t(ui, &format!("row:{}:{}", game.label(), id), hovered);
-            let lift = theme::LIFT * ht;
-            let r = egui::Rect::from_min_max(
-                rect.min - egui::vec2(0.0, lift),
-                rect.max - egui::vec2(0.0, lift),
-            );
-            let painter = ui.painter();
-            let radius = egui::CornerRadius::same(theme::R_CHIP);
-            if ht > 0.0 {
-                painter.rect_filled(
-                    r.expand(2.0),
-                    egui::CornerRadius::same(theme::R_CHIP + 2),
-                    theme::tint(theme::ACCENT, (30.0 * ht) as u8),
-                );
-            }
-            painter.rect_filled(
-                r,
-                radius,
-                theme::CARD.lerp_to_gamma(theme::CARD_HOVER, ht),
-            );
-            painter.rect_stroke(
-                r,
-                radius,
-                egui::Stroke::new(1.0, if selected_row { theme::ACCENT } else { theme::BORDER }),
-                egui::epaint::StrokeKind::Middle,
-            );
-            if selected_row {
-                let dot = egui::pos2(r.max.x - 9.0, r.max.y - 9.0);
-                painter.circle_filled(dot, 3.5, theme::ACCENT);
-                painter.circle_stroke(dot, 3.5, egui::Stroke::new(1.5, theme::BG));
-            }
-            let inner = r.shrink(6.0);
-            let img = egui::Rect::from_min_max(
-                egui::pos2(inner.max.x - 32.0, inner.min.y),
-                egui::pos2(inner.max.x, inner.max.y),
-            );
-            let key = banners::cache_key(&id);
-            match self.img_textures.get(&key) {
-                Some(tex) => {
-                    let tex_size = self
-                        .img_sizes
-                        .get(&key)
-                        .copied()
-                        .unwrap_or_else(|| egui::vec2(1.0, 1.0));
-                    let uv = cover_uv(tex_size, egui::vec2(img.width(), img.height()));
-                    painter.image(tex.id(), img, uv, egui::Color32::WHITE);
-                }
-                None => gradient_bands(painter, img, theme::CARD_HOVER, theme::BG),
-            }
-            // Name on the first line, "<game> #id" underneath - never a bare
-            // "#id". The name comes from the saved list / custom card (filled
-            // in by the source lookup); a tidy type label is the fallback.
-            let name = self.name_for(game, &id).unwrap_or_else(|| {
-                discovery::fallback_label(discovery::kind_for_id(game, &id)).to_string()
+        // Everything below Fetch scrolls: the cached list can be long and
+        // must never run past the panel into the footer.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.cached_rows(ui);
             });
-            let gal_name = ui.ctx().fonts_mut(|f| {
-                f.layout(
-                    name,
-                    egui::FontId::proportional(12.0),
-                    theme::TEXT,
-                    inner.width() - 40.0,
-                )
-            });
-            let gal_id = ui.ctx().fonts_mut(|f| {
-                f.layout(
-                    format!("{} #{}", game.label(), id),
-                    egui::FontId::proportional(10.0),
-                    theme::MUTED,
-                    inner.width() - 40.0,
-                )
-            });
-            let name_h = gal_name.size().y;
-            let row_h = name_h + gal_id.size().y + 2.0;
-            let top = inner.center().y - row_h / 2.0;
-            painter.galley(egui::pos2(inner.left(), top), gal_name, theme::TEXT);
-            painter.galley(
-                egui::pos2(inner.left(), top + name_h + 2.0),
-                gal_id,
-                theme::MUTED,
-            );
-            if response.clicked() {
-                self.load_cached(game, &id);
-            }
-            ui.add_space(6.0);
-        }
     }
 
     fn on_screenshot_request(&mut self, game: Game, id: &str) -> bool {
