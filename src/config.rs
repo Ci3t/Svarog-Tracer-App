@@ -15,6 +15,10 @@ pub struct SeriesRule {
     /// Full ID length; a longer ID with the same prefix is not this series.
     pub id_len: usize,
     pub kind: BannerKind,
+    /// When a newer ID appears in this series the older ones are no longer
+    /// current: they leave the row and fall back to history. HSR keeps its
+    /// concurrent phases, so only WuWa's rotating series set this.
+    pub latest_only: bool,
 }
 
 impl SeriesRule {
@@ -111,11 +115,13 @@ const HSR: GameConfig = GameConfig {
             prefix: "21",
             id_len: 4,
             kind: BannerKind::Character,
+            latest_only: false,
         },
         SeriesRule {
             prefix: "31",
             id_len: 4,
             kind: BannerKind::LightCone,
+            latest_only: false,
         },
     ],
     // Characters `21xx` run next to their light cones `31xx` (samples).
@@ -146,16 +152,19 @@ const GENSHIN: GameConfig = GameConfig {
             prefix: "30",
             id_len: 6,
             kind: BannerKind::Character,
+            latest_only: false,
         },
         SeriesRule {
             prefix: "40",
             id_len: 6,
             kind: BannerKind::Weapon,
+            latest_only: false,
         },
         SeriesRule {
             prefix: "50",
             id_len: 6,
             kind: BannerKind::Character,
+            latest_only: false,
         },
     ],
     // paimon.moe exposes no character/weapon pairing.
@@ -187,11 +196,13 @@ const WUWA: GameConfig = GameConfig {
             prefix: "1000",
             id_len: 6,
             kind: BannerKind::Character,
+            latest_only: true,
         },
         SeriesRule {
             prefix: "2000",
             id_len: 6,
             kind: BannerKind::Weapon,
+            latest_only: true,
         },
     ],
     // Characters `1000xx` run next to their weapons `2000xx` (samples).

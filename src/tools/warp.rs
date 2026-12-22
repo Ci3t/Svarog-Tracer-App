@@ -88,15 +88,6 @@ struct CheckState {
     auto: bool,
 }
 
-/// Persistent "New banners detected" toast with [Update] and [Dismiss]
-/// buttons (task 4). Session-only; dismissed IDs never toast again.
-#[derive(Clone)]
-struct NewToast {
-    ids: Vec<String>,
-    /// Short name list for the toast label, already truncated.
-    names: String,
-}
-
 /// Bounded in-memory texture cache bookkeeping: keys in most-recently-used
 /// order; when the cap is exceeded the oldest keys are evicted. Replaces the
 /// old "clear everything at 32" rule, which blanked every card mid-refetch
@@ -428,12 +419,8 @@ pub struct WarpTool {
     check_toast: Option<(String, bool)>,
     /// A check toast failed: its [Retry] button re-runs the check.
     check_retry: bool,
-    /// Persistent new-banner toast with Update/Dismiss buttons.
-    new_toast: Option<NewToast>,
     /// True while a long toast is expanded via its "Details" button.
     toast_expanded: bool,
-    /// IDs the user dismissed: the same batch never toasts again.
-    dismissed_new: Vec<String>,
     /// Unix seconds of the next silent periodic check; `u64::MAX` means not
     /// scheduled yet (only scheduled once a check has completed).
     auto_check_at: u64,
@@ -549,9 +536,7 @@ impl WarpTool {
             },
             check_toast: None,
             check_retry: false,
-            new_toast: None,
             toast_expanded: false,
-            dismissed_new: Vec::new(),
             auto_check_at: u64::MAX,
         };
         // Names for cached banners from earlier sessions, filled in from the
@@ -1628,44 +1613,32 @@ impl WarpTool {
                     }
                 }
                 let found = fresh_found;
-                // Toast only IDs the user has not dismissed before.
-                let fresh: Vec<(String, String)> = found
-                    .iter()
-                    .filter(|e| !self.dismissed_new.iter().any(|id| id == &e.id))
-                    .map(|e| (e.id.clone(), e.name.clone()))
-                    .collect();
-                let added = match self.banner_lists.get_mut(&game) {
+                // Task rule 3: checks apply automatically. New entries join
+                // the row; in a latest-only series the superseded IDs leave
+                // it and fall back to history (the sidebar's Cached list
+                // keeps them whenever a raw fetch exists). A failed or empty
+                // check keeps the saved list untouched.
+                let (added, pruned) = match self.banner_lists.get_mut(&game) {
                     Some(list) => {
                         let added = discovery::merge_new(list, found, now);
-                        if added > 0
+                        let pruned =
+                            discovery::prune_superseded(list, config::for_game(game), now);
+                        if added + pruned.len() > 0
                             && let Some(path) = cache::banners_file(game)
                             && let Err(err) = list.save(&path)
                         {
                             log::warn!("{err}");
                         }
-                        added
+                        (added, pruned)
                     }
-                    None => 0,
+                    None => (0, Vec::new()),
                 };
                 let gate = self.check.gates.entry(game).or_default();
                 gate.last_check = now;
                 gate.stamp = stamp;
                 self.schedule_auto_check();
-                if added > 0 {
-                    if !fresh.is_empty() {
-                        // Task 4: persistent toast with Update/Dismiss
-                        // buttons; at most four names, the rest as "+N".
-                        let mut names: Vec<String> =
-                            fresh.iter().take(4).map(|(_, name)| name.clone()).collect();
-                        if fresh.len() > 4 {
-                            names.push(format!("+{}", fresh.len() - 4));
-                        }
-                        self.new_toast = Some(NewToast {
-                            ids: fresh.into_iter().map(|(id, _)| id).collect(),
-                            names: names.join(", "),
-                        });
-                    }
-                    // Everything found was dismissed earlier: stay silent.
+                if added + pruned.len() > 0 {
+                    self.check_toast = Some(("Banners updated".to_string(), false));
                 } else if !self.check.auto {
                     // Manual check with nothing new keeps the old toast;
                     // the silent periodic one stays silent.
@@ -2989,12 +2962,14 @@ impl WarpTool {
             });
             // At most two lines, ellipsised by the layouter; full name on hover.
             let text_w = ui.available_width() - 52.0;
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap = egui::text::TextWrapping {
-                max_width: text_w,
-                max_rows: 2,
-                break_anywhere: true,
-                overflow_character: Some('\u{2026}'),
+            let mut job = egui::text::LayoutJob {
+                wrap: egui::text::TextWrapping {
+                    max_width: text_w,
+                    max_rows: 2,
+                    break_anywhere: true,
+                    overflow_character: Some('\u{2026}'),
+                },
+                ..Default::default()
             };
             job.append(
                 &name,
@@ -3234,47 +3209,6 @@ impl Tool for WarpTool {
             if dismissed {
                 self.check_toast = None;
                 self.check_retry = false;
-            }
-        }
-        // Task 4: persistent new-banner toast. [Update] keeps the cards in
-        // the row (already merged with names + image URLs; their images load
-        // through the row's image pipeline) and closes the toast. [Dismiss]
-        // also remembers the IDs so the same batch never toasts again.
-        if let Some(toast) = self.new_toast.clone() {
-            let mut action = 0; // 0 none, 1 update, 2 dismiss
-            egui::Frame::new()
-                .fill(theme::CARD)
-                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                .corner_radius(theme::R_CARD)
-                .inner_margin(theme::CARD_PAD)
-                .show(ui, |ui| {
-                    // horizontal_top + wrap: long name lists wrap instead of
-                    // running past the right edge; buttons stay top-right.
-                    ui.horizontal_top(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "New banners detected: {}",
-                                    toast.names
-                                ))
-                                .color(theme::TEXT),
-                            )
-                            .wrap(),
-                        );
-                        if theme::hand(ui.button("Update")).clicked() {
-                            action = 1;
-                        }
-                        if theme::hand(ui.button("Dismiss")).clicked() {
-                            action = 2;
-                        }
-                    });
-                });
-            if action > 0 {
-                if action == 2 {
-                    self.dismissed_new.extend(toast.ids);
-                }
-                self.new_toast = None;
-                ui.ctx().request_repaint();
             }
         }
         if self.loading {
@@ -4067,6 +4001,13 @@ mod tests {
         cache::use_test_dir("reresolve_apply");
         let mut app = WarpTool::new(symbols());
         app.ensure_banner_list(Game::WuWa);
+        // A single-entry list: the re-resolve must not trip the supersede
+        // prune, so the manual check keeps the usual "latest" note.
+        app.banner_lists
+            .get_mut(&Game::WuWa)
+            .expect("list seeded")
+            .entries
+            .retain(|e| e.id == "100046");
         app.banner_lists
             .get_mut(&Game::WuWa)
             .expect("list seeded")
@@ -4097,12 +4038,8 @@ mod tests {
             !app.img_failed.contains(&banners::cache_key("100046")),
             "the new URL must be fetchable"
         );
-        // A re-resolve is not a new banner: no "New banners detected" toast.
-        // (The manual check still reports the usual "latest" toast.)
-        assert!(
-            app.new_toast.is_none(),
-            "no new-banner toast for a re-resolve"
-        );
+        // A re-resolve is not a new banner: the manual check still reports
+        // the usual "latest" note.
         assert!(
             app.check_toast
                 .as_ref()
@@ -4122,39 +4059,46 @@ mod tests {
         assert!(app.auto_check_at >= now + 900 && app.auto_check_at <= now + 1200);
     }
 
-    /// Task 4: new banners raise the persistent toast; dismissed IDs and
-    /// silent empty checks raise nothing; a manual empty check toasts.
+    /// Task rule 3: checks apply automatically. New banners join the row and
+    /// a short "Banners updated" note shows; in a latest-only series the
+    /// superseded IDs leave the row (history keeps them); an empty check
+    /// keeps the old banners and a silent one toasts nothing.
     #[test]
-    fn new_banner_toast_rules() {
-        cache::use_test_dir("toast_rules");
+    fn checks_apply_automatically_and_superseded_leave_row() {
+        cache::use_test_dir("auto_apply_rules");
         let mut app = WarpTool::new(symbols());
         app.ensure_banner_list(Game::WuWa);
-        // New banners -> persistent toast with names.
-        app.apply_check(found_msg(Game::WuWa, vec![disc_entry("100099", "Nova")]));
-        let toast = app.new_toast.as_ref().expect("toast for new banner");
-        assert_eq!(toast.names, "Nova");
-        assert_eq!(toast.ids, ["100099"]);
-        assert!(app.check_toast.is_none());
-        // Dismissed before: merged into the row but never toasted.
-        app.new_toast = None;
-        app.dismissed_new.push("100100".to_string());
-        app.apply_check(found_msg(Game::WuWa, vec![disc_entry("100100", "Vega")]));
-        assert!(app.new_toast.is_none(), "dismissed batch must stay silent");
+        // The seed contains 100045/200045; a check that finds 100046 merges
+        // it and supersedes the old character banner.
+        app.apply_check(found_msg(Game::WuWa, vec![disc_entry("100046", "Nova")]));
+        let list = app.banner_lists.get(&Game::WuWa).expect("list");
+        assert!(
+            list.entries.iter().any(|e| e.id == "100046"),
+            "new banner joins the row"
+        );
+        assert!(
+            !list.entries.iter().any(|e| e.id == "100045"),
+            "superseded banner leaves the row for history"
+        );
+        assert_eq!(
+            app.check_toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Banners updated")
+        );
+        // An empty check keeps everything; silent, it toasts nothing.
+        app.check_toast = None;
+        app.check.auto = true;
+        app.apply_check(found_msg(Game::WuWa, vec![]));
+        assert!(app.check_toast.is_none(), "silent empty check stays silent");
         assert!(
             app.banner_lists
                 .get(&Game::WuWa)
                 .expect("list")
                 .entries
                 .iter()
-                .any(|e| e.id == "100100"),
-            "dismissed banners still join the row"
+                .any(|e| e.id == "100046"),
+            "empty check keeps the old banners"
         );
-        // Silent check with nothing new: no toast at all.
-        app.check_toast = None;
-        app.check.auto = true;
-        app.apply_check(found_msg(Game::WuWa, vec![]));
-        assert!(app.check_toast.is_none() && app.new_toast.is_none());
-        // Manual check with nothing new: the old toast stays.
+        // A manual empty check toasts the usual latest note.
         app.check.auto = false;
         app.apply_check(found_msg(Game::WuWa, vec![]));
         assert_eq!(

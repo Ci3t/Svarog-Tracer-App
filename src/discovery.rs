@@ -132,6 +132,49 @@ pub fn merge_new(list: &mut SavedList, found: Vec<Entry>, now: u64) -> usize {
     added
 }
 
+/// Task rule 3: a check applies automatically. In a `latest_only` series the
+/// newest ID supersedes the older ones: they leave the current row and fall
+/// back to history (the sidebar's Cached list keeps them whenever a raw fetch
+/// exists). Series without the flag keep every entry (HSR's concurrent
+/// phases). Returns the IDs removed, newest superseded first.
+pub fn prune_superseded(
+    list: &mut SavedList,
+    cfg: &config::GameConfig,
+    now: u64,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for rule in cfg.series {
+        if !rule.latest_only {
+            continue;
+        }
+        let mut best = 0u32;
+        let mut any = false;
+        for e in &list.entries {
+            if rule.matches(&e.id)
+                && let Some(t) = rule.tail(&e.id)
+            {
+                any = true;
+                best = best.max(t);
+            }
+        }
+        if !any {
+            continue;
+        }
+        list.entries.retain(|e| {
+            if rule.matches(&e.id) && rule.tail(&e.id).is_some_and(|t| t < best) {
+                removed.push(e.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !removed.is_empty() {
+        list.updated_at = now;
+    }
+    removed
+}
+
 /// Cache window for the silent periodic check (task rule 5): a second check
 /// inside it shows the "latest" toast without any request.
 pub const CHECK_TTL_SECS: u64 = 15 * 60;
@@ -650,6 +693,31 @@ mod tests {
         // Collab-only list: nothing to probe from.
         let collabs = wuwa_list(&["1000001"]);
         assert!(probe_plan(Game::WuWa, &collabs).is_empty());
+    }
+
+    #[test]
+    fn prune_superseded_only_touches_latest_only_series() {
+        // WuWa: the newest character/weapon supersedes the older ones.
+        let mut list = wuwa_list(&["100045", "100046", "200045"]);
+        let removed = prune_superseded(&mut list, config::for_game(Game::WuWa), 300);
+        // Only the 1000 series has two entries; the lone 200045 stays.
+        assert_eq!(removed, ["100045"]);
+        let mut ids: Vec<&str> = list.entries.iter().map(|e| e.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["100046", "200045"]);
+        assert_eq!(list.updated_at, 300);
+        // A single entry is never superseded; an empty series stays empty.
+        let mut one = wuwa_list(&["100046"]);
+        assert!(prune_superseded(&mut one, config::for_game(Game::WuWa), 300).is_empty());
+        let mut collab = wuwa_list(&["1000001"]);
+        assert!(prune_superseded(&mut collab, config::for_game(Game::WuWa), 300).is_empty());
+        // HSR keeps concurrent phases: nothing is pruned.
+        let mut hsr = SavedList {
+            updated_at: 0,
+            entries: vec![entry("2142", BannerKind::Character), entry("2143", BannerKind::Character)],
+        };
+        assert!(prune_superseded(&mut hsr, config::for_game(Game::Hsr), 300).is_empty());
+        assert_eq!(hsr.entries.len(), 2);
     }
 
     #[test]
