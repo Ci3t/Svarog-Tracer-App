@@ -1,41 +1,79 @@
 name: Release
 
+# Version-driven: on every push to main, read the version from Cargo.toml.
+# If GitHub has no release v<version> yet, test, build and publish it with
+# the windows-x64 zip + .sha256 the updater expects. If it exists, do nothing.
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
 
 permissions:
   contents: write
 
 jobs:
-  windows:
+  release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Check for an existing v<version> release
+        id: exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.version }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.exists.outputs.exists != 'true'
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: steps.exists.outputs.exists != 'true'
+
+      - name: Tests
+        if: steps.exists.outputs.exists != 'true'
+        run: cargo test
+
+      - name: Clippy
+        if: steps.exists.outputs.exists != 'true'
+        run: cargo clippy --all-targets
 
       - name: Build
+        if: steps.exists.outputs.exists != 'true'
         run: cargo build --release
 
       - name: Package
+        if: steps.exists.outputs.exists != 'true'
         shell: pwsh
         run: |
-          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $version = "${{ steps.ver.outputs.version }}"
           $zip = "svarog-tracer-v$version-windows-x64.zip"
           Copy-Item target/release/svarog-tracer.exe svarog-tracer.exe
           Compress-Archive -Path svarog-tracer.exe -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -NoNewline
 
-      - name: Release
+      - name: Publish release
+        if: steps.exists.outputs.exists != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $version = "${{ steps.ver.outputs.version }}"
           $zip = "svarog-tracer-v$version-windows-x64.zip"
-          gh release create "$env:GITHUB_REF_NAME" $zip "$zip.sha256" `
+          gh release create "v$version" $zip "$zip.sha256" `
             --title "Svarog Tracer v$version" `
             --generate-notes
