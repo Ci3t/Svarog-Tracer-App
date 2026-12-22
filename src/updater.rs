@@ -3,8 +3,8 @@
 //! - Check: `GET .../releases/latest` (no token, UA set by `fetch`), semver
 //!   compare against `CARGO_PKG_VERSION`. One check per launch; the result is
 //!   cached 6 h in `settings.json` so relaunches do not spam the API.
-//! - Dialog state: "Skip this version" remembers the version, "Remind me
-//!   later" asks again on the next launch. Both persist in settings.json.
+//! - Dialog: exactly two buttons. "Update now" installs; "Update later"
+//!   just closes it and the next launch asks again. Nothing else persists.
 //! - Install: download the windows-x64 zip (URL allow-list, 100 MB cap),
 //!   verify the `.sha256` asset, extract `svarog-tracer.exe`, then
 //!   rename the running exe to `.old`, write the new one in place, spawn
@@ -15,7 +15,7 @@
 //! can be pointed at a local mock server via `SVAROG_UPDATE_MOCK_API`.
 
 use crate::fetch;
-use crate::settings::{CachedRelease, Settings};
+use crate::settings::CachedRelease;
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -44,8 +44,6 @@ pub struct ReleaseInfo {
 pub enum Decision {
     /// Running version is the newest (or newer): no dialog.
     UpToDate,
-    /// The user skipped exactly this version: no dialog.
-    Skipped,
     /// Show the update dialog.
     Show(ReleaseInfo),
 }
@@ -127,15 +125,12 @@ fn trim_notes(body: &str) -> String {
     out
 }
 
-/// Pure dialog decision from settings and the latest release.
-pub fn decide(settings: &Settings, latest: &ReleaseInfo) -> Decision {
+/// Pure dialog decision: newer release -> show, otherwise silent.
+pub fn decide(latest: &ReleaseInfo) -> Decision {
     let current = current_version();
     let latest_v = Version::parse(&latest.version).unwrap_or(current.clone());
     if latest_v <= current {
         return Decision::UpToDate;
-    }
-    if !settings.skip_version.is_empty() && settings.skip_version == latest.version {
-        return Decision::Skipped;
     }
     Decision::Show(latest.clone())
 }
@@ -299,21 +294,17 @@ mod tests {
     }
 
     #[test]
-    fn decide_compares_versions_and_skips() {
+    fn decide_compares_versions() {
         let current = current_version(); // 0.1.0
-        let mut settings = Settings::default();
 
         // Older or equal -> up to date.
-        assert_eq!(decide(&settings, &release("0.1.0")), Decision::UpToDate);
-        assert_eq!(decide(&settings, &release("0.0.9")), Decision::UpToDate);
+        assert_eq!(decide(&release("0.1.0")), Decision::UpToDate);
+        assert_eq!(decide(&release("0.0.9")), Decision::UpToDate);
 
-        // Newer -> show.
-        assert!(matches!(decide(&settings, &release("0.2.0")), Decision::Show(_)));
-
-        // Skipped version -> silent, a newer one asks again.
-        settings.skip_version = "0.2.0".into();
-        assert_eq!(decide(&settings, &release("0.2.0")), Decision::Skipped);
-        assert!(matches!(decide(&settings, &release("0.3.0")), Decision::Show(_)));
+        // Newer -> show. There is no skip: "Update later" only closes the
+        // dialog, so every launch with a newer release asks again.
+        assert!(matches!(decide(&release("0.2.0")), Decision::Show(_)));
+        assert!(matches!(decide(&release("0.3.0")), Decision::Show(_)));
         assert!(current.pre.is_empty());
     }
 

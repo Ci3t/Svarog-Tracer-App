@@ -46,8 +46,7 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String
 /// What the user clicked in the update dialog.
 enum UpdateAction {
     Update,
-    Remind,
-    Skip,
+    Later,
 }
 
 /// Messages from the update worker threads.
@@ -68,7 +67,7 @@ fn epoch_now() -> u64 {
 }
 
 /// GitHub Releases update state: one check per launch (the result is cached
-/// 6 h in settings.json), a premium dialog with Update / Remind / Skip, and
+/// 6 h in settings.json), a premium dialog with Update now / Update later, and
 /// a download with progress. All network work runs on worker threads; the UI
 /// only drains the channel and repaints while something is in flight.
 pub struct UpdateState {
@@ -159,7 +158,7 @@ impl UpdateState {
                 if let Err(e) = settings::save(&s) {
                     log::warn!("settings save failed: {e}");
                 }
-                if let updater::Decision::Show(release) = updater::decide(&s, &info) {
+                if let updater::Decision::Show(release) = updater::decide(&info) {
                     self.dialog = Some(release);
                 }
             }
@@ -300,11 +299,8 @@ impl UpdateState {
                         if theme::hand(ui.button("Update now")).clicked() {
                             action = Some(UpdateAction::Update);
                         }
-                        if theme::hand(ui.button("Remind me later")).clicked() {
-                            action = Some(UpdateAction::Remind);
-                        }
-                        if theme::hand(ui.button("Skip this version")).clicked() {
-                            action = Some(UpdateAction::Skip);
+                        if theme::hand(ui.button("Update later")).clicked() {
+                            action = Some(UpdateAction::Later);
                         }
                     });
                 }
@@ -312,22 +308,8 @@ impl UpdateState {
         });
         match action {
             Some(UpdateAction::Update) => self.start_download(&info),
-            Some(UpdateAction::Remind) => {
-                // Remind me later: ask again on the next launch.
-                let mut s = settings::load();
-                s.remind_later = true;
-                if let Err(e) = settings::save(&s) {
-                    log::warn!("settings save failed: {e}");
-                }
-                self.dialog = None;
-            }
-            Some(UpdateAction::Skip) => {
-                // Skip: never ask again for this version.
-                let mut s = settings::load();
-                s.skip_version = info.version.clone();
-                if let Err(e) = settings::save(&s) {
-                    log::warn!("settings save failed: {e}");
-                }
+            Some(UpdateAction::Later) => {
+                // Update later: close the dialog; the next launch asks again.
                 self.dialog = None;
             }
             None => {}

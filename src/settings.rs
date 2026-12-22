@@ -1,8 +1,7 @@
 //! Persistent app settings: `svarog-tracer/settings.json` in the local
-//! app-data folder. Holds the update-dialog state (skipped version,
-//! "remind me later", the 6-hour check cache) plus room for future user
-//! preferences. Missing or corrupt file falls back to defaults; saving
-//! failures are logged, never fatal.
+//! app-data folder. Holds the 6-hour update-check cache plus room for
+//! future user preferences. Missing or corrupt file falls back to defaults;
+//! saving failures are logged, never fatal.
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -40,13 +39,6 @@ pub struct CachedRelease {
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct Settings {
-    /// Version the user answered "Skip this version" to. Never asked again
-    /// for it; a newer version asks again.
-    #[serde(default)]
-    pub skip_version: String,
-    /// True when the user answered "Remind me later": ask again next launch.
-    #[serde(default)]
-    pub remind_later: bool,
     /// Epoch seconds of the last successful check (6 h cache window).
     #[serde(default)]
     pub update_check_at: u64,
@@ -95,8 +87,6 @@ mod tests {
         // Missing file -> defaults.
         assert_eq!(load(), Settings::default());
         let mut s = load();
-        s.skip_version = "0.2.0".into();
-        s.remind_later = true;
         s.update_cached = Some(CachedRelease {
             version: "0.2.0".into(),
             notes: "notes".into(),
