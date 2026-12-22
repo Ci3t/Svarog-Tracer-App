@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 dirs = "7.0.0"
-eframe = { version = "0.35.0", features = ["glow"] }
+# glow only: wgpu measured 168 MB idle vs glow 155 MB with identical output.
+eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 egui = "0.35.0"
 image = { version = "0.25.10", features = ["webp"] }
 log = "0.4.35"

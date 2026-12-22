@@ -305,17 +305,10 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    // Renderer override for the memory measurement (SVAROG_RENDERER=glow|wow);
-    // unset keeps eframe's default backend.
-    let mut options = eframe::NativeOptions {
+    let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
-    match std::env::var("SVAROG_RENDERER").ok().as_deref() {
-        Some("glow") => options.renderer = eframe::Renderer::Glow,
-        Some("wow") => options.renderer = eframe::Renderer::Wgpu,
-        _ => {}
-    }
     eframe::run_native(
         "Svarog Tracer",
         options,
