@@ -26,15 +26,17 @@ jobs:
       - name: Check for an existing v<version> release
         id: exists
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "v${{ steps.ver.outputs.version }}" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+          # Public read of the releases API; never fails the step (exit 0).
+          $v = "${{ steps.ver.outputs.version }}"
+          $exists = "false"
+          try {
+            $code = & curl.exe -s -o NUL -w "%{http_code}" `
+              "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v$v"
+            if ("$code".Trim() -eq "200") { $exists = "true" }
+          } catch { $exists = "false" }
+          "exists=$exists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          exit 0
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.exists.outputs.exists != 'true'
