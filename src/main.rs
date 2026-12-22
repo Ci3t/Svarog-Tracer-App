@@ -198,6 +198,70 @@ fn install_logger() {
 /// matter what the working directory is at runtime.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
+/// `--live-check`: for every current banner of every game, print game, id,
+/// strategy used, total pulls, histogram length, partial/full and cache age.
+/// Real network, no UI. Live data is fetched first, so a stale cache never
+/// hides fresher data; the cache is only a fallback when the fetch fails.
+fn live_check() {
+    for game in model::Game::ALL {
+        let saved = cache::banners_file(game)
+            .and_then(|p| discovery::SavedList::load(&p))
+            .unwrap_or_else(|| discovery::SavedList::seed(game));
+        println!("== {} ==", game.as_str());
+        for entry in &saved.entries {
+            let age = cache::age(game, &entry.id);
+            // Live first: a stale cache must never hide fresher data.
+            let live = fetch::get(&source::url_for(game, &entry.id)).ok();
+            let raw = match live {
+                Some(r) => Some(r),
+                None => cache::load(game, &entry.id),
+            };
+            let raw = match raw {
+                Some(r) => r,
+                None => {
+                    println!(
+                        "  #{}  FETCH FAILED (cache age: {})",
+                        entry.id,
+                        fmt_age(age)
+                    );
+                    continue;
+                }
+            };
+            let (result, strategy) = source::parse_with_strategy(game, &entry.id, &raw);
+            match result {
+                Ok(stats) => {
+                    let mode = if stats.histogram_available && !stats.pulls.is_empty() {
+                        "full"
+                    } else if stats.total_pulls_5 > 0 || stats.users > 0 || !stats.extra_totals.is_empty() {
+                        "partial"
+                    } else {
+                        "none"
+                    };
+                    println!(
+                        "  #{}  strategy={}  pulls_5={}  hist_len={}  mode={}  cache_age={}",
+                        entry.id,
+                        strategy.unwrap_or("source-json"),
+                        stats.total_pulls_5,
+                        stats.pulls.len(),
+                        mode,
+                        fmt_age(age),
+                    );
+                }
+                Err(err) => println!("  #{}  PARSE FAILED: {}", entry.id, err),
+            }
+            // Same rate limit as the app: at most one request per second.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+    }
+}
+
+fn fmt_age(age: Option<std::time::Duration>) -> String {
+    match age {
+        None => "no cache".to_string(),
+        Some(a) => format!("{}m", a.as_secs() / 60),
+    }
+}
+
 /// Decode the embedded icon into egui's `IconData` (RGBA). Returns `None` on
 /// decode failure instead of panicking, so a bad asset can never break startup.
 fn app_icon() -> Option<egui::IconData> {
@@ -222,6 +286,11 @@ fn main() -> eframe::Result {
     if let Ok(exe) = std::env::current_exe() {
         updater::cleanup_old(&exe);
     }
+    // Headless live-data check: no UI, real network, prints per-banner status.
+    if std::env::args().any(|a| a == "--live-check") {
+        live_check();
+        return Ok(());
+    }
     let perf = parse_perf_args();
     let twitch = parse_twitch_override();
     let (screenshot, (width, height)) = match parse_screenshot_args() {
@@ -236,10 +305,17 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    let options = eframe::NativeOptions {
+    // Renderer override for the memory measurement (SVAROG_RENDERER=glow|wow);
+    // unset keeps eframe's default backend.
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    match std::env::var("SVAROG_RENDERER").ok().as_deref() {
+        Some("glow") => options.renderer = eframe::Renderer::Glow,
+        Some("wow") => options.renderer = eframe::Renderer::Wgpu,
+        _ => {}
+    }
     eframe::run_native(
         "Svarog Tracer",
         options,

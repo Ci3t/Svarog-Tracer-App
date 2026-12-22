@@ -271,11 +271,24 @@ pub fn og_title(html: &str) -> Option<String> {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&");
-    if name.is_empty() {
+    if name.is_empty() || is_chrome_title(&name) {
         None
     } else {
         Some(name)
     }
+}
+
+/// wuwatracker answers 200 with a chrome title for every ID that is not a
+/// banner ("Global Statistics | Wuthering Waves Resource & Companion App |
+/// WuWa Tracker"), so a 404 never ends a probe. A real banner page prefixes
+/// its og:title with the banner names. Without rejecting the chrome title
+/// the discovery probe accepted every probed ID as a "Global Statistics"
+/// banner (the junk saved-list bug).
+pub fn is_chrome_title(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "global statistics" | "wuwa tracker" | "wuthering waves"
+    )
 }
 
 /// Ordered named strategies for WuWa stats (NOTES.md "WuWa stats
@@ -440,6 +453,16 @@ mod tests {
     #[test]
     fn og_title_missing_returns_none() {
         assert_eq!(og_title("<html><head></head></html>"), None);
+    }
+
+    /// Regression: wuwatracker serves HTTP 200 plus this chrome title for
+    /// every non-banner ID; the probe must treat it as a miss, not a banner.
+    #[test]
+    fn og_title_generic_stats_page_is_none() {
+        let html = "<meta property=\"og:title\" content=\"Global Statistics | Wuthering Waves Resource &amp; Companion App | WuWa Tracker\"/>";
+        assert_eq!(og_title(html), None);
+        assert!(is_chrome_title("Global Statistics"));
+        assert!(!is_chrome_title("Lucilla & Cartethyia"));
     }
 
     /// Regression: wuwatracker og:title carries HTML entities; card names

@@ -214,6 +214,7 @@ pub fn draw(
     star: &str,
     anim: f32,
     hover: Option<egui::Pos2>,
+    you: Option<u32>,
 ) {
     let anim = theme::ease_out(anim);
     if points.is_empty() || !layout.valid() {
@@ -361,6 +362,27 @@ pub fn draw(
     for pt in layout.line.iter().copied().flatten() {
         if pt.x <= reveal_x {
             painter.circle_filled(pt, 2.2, line_color);
+        }
+    }
+
+    // "You: N" marker at the user's saved pity: accent vertical line plus a
+    // small label, drawn with the same x mapping as the bars and labels and
+    // clipped to the chart rect like everything else.
+    if let Some(roll) = you.filter(|r| *r >= 1) {
+        let x = plot.left() + (roll as f32 - 0.5) * layout.slot;
+        if x >= plot.left() && x <= plot.right() {
+            painter.vline(
+                x,
+                plot.top()..=plot.bottom(),
+                egui::Stroke::new(1.5, theme::tint(theme::ACCENT, 210)),
+            );
+            painter.text(
+                egui::pos2(x + 4.0, plot.top() + 5.0),
+                egui::Align2::LEFT_TOP,
+                format!("You: {roll}"),
+                small.clone(),
+                theme::ACCENT,
+            );
         }
     }
 

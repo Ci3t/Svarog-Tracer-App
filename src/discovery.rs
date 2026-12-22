@@ -47,7 +47,12 @@ pub struct SavedList {
 impl SavedList {
     pub fn load(path: &Path) -> Option<SavedList> {
         let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        let mut list: SavedList = serde_json::from_str(&raw).ok()?;
+        // Lists saved before the chrome-title probe fix carry entries named
+        // "Global Statistics" that are not banners at all: drop them on load;
+        // the next check re-probes and names real pages correctly.
+        list.entries.retain(|e| !crate::source::wuwa::is_chrome_title(&e.name));
+        Some(list)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -683,6 +688,21 @@ mod tests {
         merge_new(&mut list, vec![entry("100046", BannerKind::Character)], 200);
         assert!(list.entries.iter().find(|e| e.id == "100046").unwrap().is_new);
         assert!(!list.entries.iter().find(|e| e.id == "100045").unwrap().is_new);
+    }
+
+    /// Junk entries from the chrome-title probe bug never load back in.
+    #[test]
+    fn saved_list_load_drops_chrome_junk_entries() {
+        let dir = std::env::temp_dir().join("svarog-tracer-tests").join("load_junk");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("wuwa.json");
+        let mut list = wuwa_list(&["100046"]);
+        list.entries.push(entry("100048", BannerKind::Character));
+        list.entries.last_mut().unwrap().name = "Global Statistics".to_string();
+        list.save(&path).expect("save");
+        let loaded = SavedList::load(&path).expect("load");
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].id, "100046");
     }
 
     #[test]

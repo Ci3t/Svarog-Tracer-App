@@ -97,6 +97,56 @@ struct NewToast {
     names: String,
 }
 
+/// Bounded in-memory texture cache bookkeeping: keys in most-recently-used
+/// order; when the cap is exceeded the oldest keys are evicted. Replaces the
+/// old "clear everything at 32" rule, which blanked every card mid-refetch
+/// (the sidebar thumbnails bug).
+struct TextureLru {
+    keys: Vec<String>,
+    cap: usize,
+}
+
+impl TextureLru {
+    fn new(cap: usize) -> Self {
+        Self {
+            keys: Vec::new(),
+            cap,
+        }
+    }
+
+    /// Mark `key` as most recently used and return the keys to evict so the
+    /// cache stays within `cap` (empty while under the cap).
+    fn touch(&mut self, key: &str) -> Vec<String> {
+        if let Some(pos) = self.keys.iter().position(|k| k == key) {
+            self.keys.remove(pos);
+        }
+        self.keys.push(key.to_string());
+        let mut evicted = Vec::new();
+        while self.keys.len() > self.cap {
+            match self.keys.first().cloned() {
+                Some(old) => {
+                    self.keys.remove(0);
+                    evicted.push(old);
+                }
+                None => break,
+            }
+        }
+        evicted
+    }
+}
+
+#[test]
+fn texture_lru_evicts_oldest_and_keeps_cap() {
+    let mut lru = TextureLru::new(2);
+    assert!(lru.touch("a").is_empty());
+    assert!(lru.touch("b").is_empty());
+    // c arrives: only the oldest (a) is evicted, not everything.
+    assert_eq!(lru.touch("c"), vec!["a".to_string()]);
+    // Touching b makes it most recent, so d evicts c, not b.
+    assert!(lru.touch("b").is_empty());
+    assert_eq!(lru.touch("d"), vec!["c".to_string()]);
+}
+
 /// One background banner-image reply (task 3). Keyed, not sequenced: image
 /// results are per-banner and stay valid across game switches.
 enum ImageMsg {
@@ -324,6 +374,8 @@ pub struct WarpTool {
     image_rx: mpsc::Receiver<ImageMsg>,
     /// Loaded textures per cache key (handle kept alive: Drop frees it).
     img_textures: HashMap<String, egui::TextureHandle>,
+    /// LRU order for `img_textures`; eviction drops only the oldest keys.
+    img_lru: TextureLru,
     /// Source pixel size per cache key, for cover-crop UVs.
     img_sizes: HashMap<String, egui::Vec2>,
     /// Keys whose image fetch failed: placeholder shown, no retry this run.
@@ -341,14 +393,13 @@ pub struct WarpTool {
     /// Per-widget hover highlight animation (key -> state), eased over
     /// `theme::HOVER_MS`; repaints only while a transition is in flight.
     hover_anims: HashMap<String, theme::HoverAnim>,
-    /// User pity state for the currently viewed banner (`pity.json`);
-    /// reloaded whenever the viewed `(game, id)` changes.
+    /// User pity state for the currently viewed `(game, pool)`
+    /// (`pity.json`); reloaded whenever the viewed pool changes.
     own_pity: Option<own_data::PityState>,
-    /// Manual pity editor draft; `Some` while the editor is open.
-    pity_edit: Option<own_data::PityState>,
-    /// Last local-log scan report for the current banner.
-    pity_scan: Option<own_data::ScanReport>,
-    /// `(game, banner_key)` whose pity is shown; guards stale updates.
+    /// Manual pity editor; `Some` while the editor is open. Initialised
+    /// once on open so typing and the checkbox survive repaints (bug B).
+    pity_edit: Option<PityEditor>,
+    /// `"<game>:<pool>"` whose pity is shown; guards stale updates.
     pity_view_key: Option<String>,
     /// Cached strategy chip widths/height per step signature.
     strategy_measure: Option<(String, Vec<f32>, f32)>,
@@ -434,6 +485,16 @@ impl BannerFilter {
     }
 }
 
+/// Manual pity editor state (bug B): lives in the tool so the text buffer
+/// and the checkbox are initialised once when the editor opens and are
+/// never re-derived from the saved state every frame.
+struct PityEditor {
+    /// Raw text of the 5★ pity field; parsed on Save.
+    text: String,
+    /// "5★ guaranteed (next 5★ is the featured one)" checkbox.
+    guaranteed: bool,
+}
+
 impl WarpTool {
     pub fn new(symbols: Symbols) -> Self {
         let (image_tx, image_rx) = mpsc::channel();
@@ -452,6 +513,7 @@ impl WarpTool {
             image_rx,
             img_sizes: HashMap::new(),
             img_textures: HashMap::new(),
+            img_lru: TextureLru::new(32),
             img_failed: HashSet::new(),
             img_pending: HashSet::new(),
             img_resolving: HashSet::new(),
@@ -460,7 +522,6 @@ impl WarpTool {
             hover_anims: HashMap::new(),
             own_pity: None,
             pity_edit: None,
-            pity_scan: None,
             pity_view_key: None,
             strategy_measure: None,
         banner_lists: HashMap::new(),
@@ -1002,11 +1063,11 @@ impl WarpTool {
             match self.image_rx.try_recv() {
                 Ok(ImageMsg::Ok { key, color }) => {
                     self.img_pending.remove(&key);
-                    // Bounded in-memory texture cache: beyond the number of
-                    // banners any game has, drop everything and re-decode
-                    // from the disk cache on demand.
-                    if self.img_textures.len() >= 32 {
-                        self.img_textures.clear();
+                    // Bounded in-memory texture cache: only the oldest keys
+                    // are evicted past the cap, never the whole cache.
+                    for old in self.img_lru.touch(&key) {
+                        self.img_textures.remove(&old);
+                        self.img_sizes.remove(&old);
                     }
                     let size = egui::vec2(color.size[0] as f32, color.size[1] as f32);
                     let tex = ctx.load_texture(&key, color, egui::TextureOptions::LINEAR);
@@ -2376,9 +2437,9 @@ impl WarpTool {
         (widths, h + 12.0)
     }
 
-    /// User pity header + next-move advisor, directly above PULL STRATEGY.
-    /// Read-only: local game-log scan plus manual entry. Tokens from
-    /// imported URLs never reach the UI text, only the redacted form.
+    /// User pity card, directly above PULL STRATEGY: manual entry only
+    /// (bug B: no log scanning, no import). Saved per `(game, pool)`, so
+    /// the value survives switching between banners of the same type.
     fn show_own_pity(&mut self, ui: &mut egui::Ui, steps: &[strategy::Step]) {
         let Some(loaded) = self.loaded.as_ref() else {
             return;
@@ -2386,12 +2447,12 @@ impl WarpTool {
         let game = loaded.stats.game;
         let id = loaded.id.clone();
         let hard5 = loaded.stats.pity_window().hard_pity;
-        let key = own_data::pity_key(game, &id);
+        let pool = own_data::pool_for(game, &id);
+        let key = own_data::pity_key(game, pool);
         if self.pity_view_key.as_deref() != Some(key.as_str()) {
             self.pity_view_key = Some(key);
-            self.own_pity = own_data::get_pity(game, &id);
+            self.own_pity = own_data::get_pity(game, pool);
             self.pity_edit = None;
-            self.pity_scan = None;
         }
         egui::Frame::new()
             .fill(theme::CARD)
@@ -2399,43 +2460,27 @@ impl WarpTool {
             .corner_radius(theme::R_CARD)
             .inner_margin(theme::CARD_PAD)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Your pity").strong().color(theme::TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::hand(ui.small_button("Scan local logs")).clicked() {
-                            self.pity_scan = Some(own_data::scan(game));
-                        }
-                        let edit_open = self.pity_edit.is_some();
-                        let label = if edit_open { "Close editor" } else { "Set manually" };
-                        if theme::hand(ui.small_button(label)).clicked() {
-                            self.pity_edit = if edit_open {
-                                None
-                            } else {
-                                Some(self.pity_edit.clone().unwrap_or(own_data::PityState {
-                                    hard_pity_5: hard5,
-                                    ..Default::default()
-                                }))
-                            };
-                        }
+                // Without a saved value the card shows only "Set your pity".
+                if self.own_pity.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Your pity").strong().color(theme::TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let edit_open = self.pity_edit.is_some();
+                            let label = if edit_open { "Close editor" } else { "Edit" };
+                            if theme::hand(ui.small_button(label)).clicked() {
+                                self.open_pity_editor();
+                            }
+                        });
                     });
-                });
+                }
                 match self.own_pity.clone() {
                     Some(state) => {
-                        let (five, four) = own_data::pity_line(&state);
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(five).strong().size(18.0).color(theme::TEXT),
-                            );
-                            ui.add_space(16.0);
-                            ui.label(
-                                egui::RichText::new(four)
+                                egui::RichText::new(own_data::pity_line(&state))
                                     .strong()
                                     .size(18.0)
-                                    .color(if state.pity_4.is_some() {
-                                        theme::TEXT
-                                    } else {
-                                        theme::MUTED
-                                    }),
+                                    .color(theme::TEXT),
                             );
                             for tag in own_data::guarantee_tags(&state) {
                                 ui.label(egui::RichText::new(tag).color(theme::ACCENT));
@@ -2451,113 +2496,180 @@ impl WarpTool {
                             );
                         });
                         ui.add_space(4.0);
+                        self.pity_progress_bar(ui, game, pool, &state);
+                        ui.add_space(6.0);
+                        // Two plain lines computed from the strategy steps'
+                        // real from/to values (never the chip text).
+                        let (now, then) =
+                            own_data::advisor(state.pity_5, state.hard_pity_5, steps);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Next move: {}",
-                                    own_data::next_move(state.pity_5, state.hard_pity_5, steps)
-                                ))
-                                .color(theme::TEXT),
+                                egui::RichText::new(format!("Now: {now}")).color(theme::TEXT),
                             )
                             .wrap(),
                         );
+                        if let Some(then) = then {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("Then: {then}"))
+                                        .color(theme::MUTED),
+                                )
+                                .wrap(),
+                            );
+                        }
                     }
                     None => {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "No pity tracked for this banner yet — scan your local game logs or set it manually.",
-                                )
-                                .color(theme::MUTED),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-                if let Some(draft) = self.pity_edit.clone() {
-                    ui.add_space(6.0);
-                    let mut draft = draft;
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("5★ pity").color(theme::MUTED));
-                        ui.add(egui::DragValue::new(&mut draft.pity_5).range(0..=hard5));
-                        let mut four = draft.pity_4.is_some();
-                        if ui.checkbox(&mut four, "track 4★").changed() {
-                            draft.pity_4 = if four { draft.pity_4.or(Some(0)) } else { None };
-                        }
-                        if let Some(p4) = draft.pity_4.as_mut() {
-                            ui.add(egui::DragValue::new(p4).range(0..=draft.hard_pity_4));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let mut g5 = draft.guaranteed_5 == Some(true);
-                        if ui.checkbox(&mut g5, "5★ guaranteed").changed() {
-                            draft.guaranteed_5 = if g5 { Some(true) } else { None };
-                        }
-                        let mut g4 = draft.guaranteed_4 == Some(true);
-                        if ui.checkbox(&mut g4, "4★ guaranteed").changed() {
-                            draft.guaranteed_4 = if g4 { Some(true) } else { None };
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if theme::hand(ui.button("Save")).clicked() {
-                            let mut state = draft.clone();
-                            state.hard_pity_5 = hard5;
-                            state.source = "manual".to_owned();
-                            match own_data::set_pity(game, &id, state.clone()) {
-                                Ok(()) => {
-                                    self.own_pity = Some(state);
-                                    self.pity_edit = None;
+                        // A `right_to_left` scope placed directly in a top-down
+                        // ui swallows the whole remaining scroll height; bound it
+                        // to one button row so later sections stay on-screen.
+                        let size =
+                            egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if theme::hand(ui.button("Set your pity")).clicked() {
+                                    self.open_pity_editor();
                                 }
-                                Err(e) => self.error = Some(e),
-                            }
-                        }
-                        if theme::hand(ui.button("Cancel")).clicked() {
-                            self.pity_edit = None;
-                        }
-                    });
+                            },
+                        );
+                    }
                 }
-                if let Some(report) = self.pity_scan.clone() {
-                    ui.add_space(6.0);
-                    for note in &report.notes {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(note).color(theme::MUTED)).wrap(),
-                        );
-                    }
-                    for found in &report.found {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(own_data::redact_url(&found.url))
-                                    .monospace()
-                                    .color(theme::TEXT),
-                            );
-                            if !found.allowed {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "host/path outside allowlist — not offered",
-                                    )
-                                    .color(theme::MUTED),
-                                );
-                            }
-                            if theme::hand(ui.small_button("Open in browser")).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::same_tab(found.url.clone()));
-                            }
-                            if theme::hand(ui.small_button("Copy URL")).clicked() {
-                                ui.ctx().copy_text(found.url.clone());
-                            }
-                        });
-                        ui.label(
-                            egui::RichText::new(format!("from {}", found.path.display()))
-                                .color(theme::MUTED),
-                        );
-                    }
-                    if report.found.is_empty() && report.notes.is_empty() {
-                        ui.label(
-                            egui::RichText::new("Nothing usable in the local game logs.")
-                                .color(theme::MUTED),
-                        );
-                    }
+                self.own_pity_editor(ui, game, pool, hard5);
+            });
+    }
+
+    /// Pity progress bar: full width = hard pity, the soft-pity zone tinted
+    /// accent, the filled part solid accent.
+    fn pity_progress_bar(&self, ui: &mut egui::Ui, game: Game, pool: &str, state: &own_data::PityState) {
+        let cfg = config::for_game(game);
+        let range = if pool == "weapon" { &cfg.weapon } else { &cfg.character };
+        let hard = state.hard_pity_5.max(1);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(4), theme::CARD_HOVER);
+        let x = |roll: u32| {
+            rect.left() + (roll as f32 / hard as f32).clamp(0.0, 1.0) * rect.width()
+        };
+        let soft = range.soft_start.min(hard);
+        if soft < hard {
+            painter.rect_filled(
+                egui::Rect::from_two_pos(
+                    egui::pos2(x(soft), rect.top()),
+                    egui::pos2(x(hard), rect.bottom()),
+                ),
+                egui::CornerRadius::same(4),
+                theme::tint(theme::ACCENT, 48),
+            );
+        }
+        let filled = state.pity_5.min(hard);
+        if filled > 0 {
+            painter.rect_filled(
+                egui::Rect::from_two_pos(
+                    egui::pos2(rect.left(), rect.top()),
+                    egui::pos2(x(filled), rect.bottom()),
+                ),
+                egui::CornerRadius::same(4),
+                theme::ACCENT,
+            );
+        }
+    }
+
+    /// Opens the manual editor, seeded from the saved state exactly once
+    /// (bug B: re-seeding from the saved state every frame is what made
+    /// typed values reset to 0).
+    fn open_pity_editor(&mut self) {
+        self.pity_edit = if self.pity_edit.is_some() {
+            None
+        } else {
+            Some(PityEditor {
+                text: self
+                    .own_pity
+                    .as_ref()
+                    .map(|s| s.pity_5.to_string())
+                    .unwrap_or_default(),
+                guaranteed: self.own_pity.as_ref().and_then(|s| s.guaranteed_5) == Some(true),
+            })
+        };
+    }
+
+    /// Manual pity editor: numeric field (Enter saves, Esc cancels), one
+    /// "5★ guaranteed" checkbox, and Save disabled until the value is a
+    /// plain number in `0..=(hard - 1)`.
+    fn own_pity_editor(&mut self, ui: &mut egui::Ui, game: Game, pool: &str, hard5: u32) {
+        let mut save_value: Option<u32> = None;
+        let mut guaranteed_saved = false;
+        let mut close = false;
+        if let Some(ed) = self.pity_edit.as_mut() {
+            ui.add_space(6.0);
+            let parsed = own_data::parse_pity_input(&ed.text, hard5);
+            let mut enter = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("5★ pity").color(theme::MUTED));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut ed.text)
+                        .desired_width(48.0)
+                        .hint_text(format!("0-{}", hard5.saturating_sub(1))),
+                );
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter = true;
                 }
             });
+            let invalid = own_data::parse_pity_input(&ed.text, hard5)
+                .err()
+                .filter(|_| !ed.text.trim().is_empty());
+            if let Some(msg) = invalid {
+                ui.label(egui::RichText::new(msg).color(theme::MUTED));
+            }
+            let mut guaranteed = ed.guaranteed;
+            if ui
+                .checkbox(&mut guaranteed, "5★ guaranteed (next 5★ is the featured one)")
+                .changed()
+            {
+                ed.guaranteed = guaranteed;
+            }
+            guaranteed_saved = ed.guaranteed;
+            let mut save_clicked = false;
+            let mut cancel_clicked = false;
+            ui.horizontal(|ui| {
+                let save = if parsed.is_ok() {
+                    theme::hand(ui.button("Save"))
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Save"))
+                };
+                let cancel = theme::hand(ui.button("Cancel"));
+                save_clicked = save.clicked();
+                cancel_clicked = cancel.clicked();
+            });
+            if cancel_clicked || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            if (enter || save_clicked) && parsed.is_ok() {
+                save_value = parsed.ok();
+            }
+        }
+        if close {
+            self.pity_edit = None;
+            return;
+        }
+        let Some(value) = save_value else {
+            return;
+        };
+        let state = own_data::PityState {
+            pity_5: value,
+            hard_pity_5: hard5,
+            guaranteed_5: Some(guaranteed_saved),
+            updated_at: 0,
+            source: "manual".to_string(),
+        };
+        match own_data::set_pity(game, pool, state.clone()) {
+            Ok(()) => {
+                self.own_pity = Some(state);
+                self.pity_edit = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
     }
 
     /// PULL STRATEGY card, ported from the TS `pullStrategy` useMemo
@@ -2565,7 +2677,7 @@ impl WarpTool {
     /// Card and chips are allocated manually: a `Frame` scope reports its
     /// full desired width, which would widen the page's scroll content and
     /// push every later widget (including the chart) past the viewport.
-    fn show_strategy(&mut self, ui: &mut egui::Ui, steps: &[strategy::Step]) {
+    fn show_strategy(&mut self, ui: &mut egui::Ui, steps: &[strategy::Step], you: Option<u32>) {
         if steps.is_empty() {
             return;
         }
@@ -2636,13 +2748,42 @@ impl WarpTool {
                 let (fill, stroke, action) = chip_colors(steps[i].kind);
                 let cr =
                     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(widths[i], chip_h));
+                // "you are here": the chip whose range contains the user's
+                // pity gets the accent border, tint, glow and a dot.
+                let here = you.is_some_and(|p| steps[i].from <= p && p <= steps[i].to);
+                if here {
+                    ui.painter().rect_filled(
+                        cr.expand(2.0),
+                        egui::CornerRadius::same(theme::R_CHIP + 2),
+                        theme::tint(theme::ACCENT, 40),
+                    );
+                }
                 ui.painter().rect(
                     cr,
                     egui::CornerRadius::same(theme::R_CHIP),
-                    theme::with_fade(fill, p),
-                    egui::Stroke::new(1.0, theme::with_fade(stroke, p)),
+                    theme::with_fade(
+                        if here { theme::tint(theme::ACCENT, 26) } else { fill },
+                        p,
+                    ),
+                    egui::Stroke::new(
+                        if here { 1.4 } else { 1.0 },
+                        theme::with_fade(if here { theme::ACCENT } else { stroke }, p),
+                    ),
                     egui::StrokeKind::Inside,
                 );
+                if here {
+                    ui.painter().circle_filled(
+                        egui::pos2(cr.left() + 5.0, cr.center().y),
+                        2.2,
+                        theme::ACCENT,
+                    );
+                    let resp = ui.interact(
+                        cr,
+                        egui::Id::new(("strategy_chip_here", i)),
+                        egui::Sense::hover(),
+                    );
+                    resp.on_hover_text("You are here");
+                }
                 let mut cui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_max(
@@ -2715,6 +2856,7 @@ impl WarpTool {
             return;
         };
         let elapsed = self.anim_elapsed_ms();
+        let you = self.own_pity.as_ref().map(|s| s.pity_5);
         chart::draw(
             ui,
             layout,
@@ -2722,6 +2864,7 @@ impl WarpTool {
             self.symbols.star,
             elapsed / theme::ANIM_MS,
             response.hover_pos(),
+            you,
         );
     }
 
@@ -3141,8 +3284,9 @@ impl Tool for WarpTool {
             } else {
                 Vec::new()
             };
-            self.show_own_pity(ui, &steps);
-            self.show_strategy(ui, &steps);
+        self.show_own_pity(ui, &steps);
+        let you = self.own_pity.as_ref().map(|s| s.pity_5);
+        self.show_strategy(ui, &steps, you);
         }
         ui.add_space(theme::GAP);
         self.show_charts(ui);
@@ -3455,6 +3599,71 @@ mod tests {
         assert!(app.store.is_empty(), "stale reply must not write the store");
         assert!(app.error.is_none(), "stale replies are dropped silently");
         assert!(!app.loading);
+    }
+
+    /// Regression (missing chart): a `right_to_left` scope placed directly in
+    /// the top-down "Your pity" card swallows the whole remaining scroll
+    /// height, pushing the strategy card and the chart below the viewport.
+    /// With data loaded and pity unset, the chart rect must stay inside a
+    /// 900px-tall window.
+    #[test]
+    fn own_pity_card_never_swallows_scroll_height() {
+        let ctx = egui::Context::default();
+        let mut app = WarpTool::new(symbols());
+        for b in banners::current_banners(Game::Hsr) {
+            app.img_failed.insert(banners::cache_key(&b.banner_id));
+        }
+        // 1600x900 window: `screen_rect` is what egui falls back on for the
+        // root viewport when no backend reports one (headless).
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // Same wrapper the real app uses (src/app.rs): the page lives in a
+        // vertical ScrollArea inside a viewport-sized CentralPanel.
+        let content_h = std::cell::Cell::new(0.0f32);
+        let frame = |app: &mut WarpTool| {
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                app.logic(&ctx);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        app.ui(ui);
+                        content_h.set(ui.min_rect().height());
+                    });
+            });
+        };
+        app.banner_id = "2148".to_string();
+        app.fetch_seq += 1;
+        let (tx, rx) = mpsc::channel();
+        app.fetch_rx = Some(rx);
+        app.loading = true;
+        frame(&mut app);
+        tx.send(ok_msg(app.fetch_seq, Game::Hsr, "2148", hsr_stats())).expect("send");
+        drop(tx);
+        app.logic(&ctx);
+        frame(&mut app);
+        assert!(app.loaded.is_some(), "data must land before the check");
+        assert!(app.own_pity.is_none(), "covers the unset-pity state");
+        let layout = app.chart_cache.layout().expect("chart layout must exist");
+        // The stretched pity card filled the whole remaining viewport height,
+        // pushing the chart's top below the first screen ("the chart
+        // disappeared"). The chart top must start on the first screen and
+        // stay inside the scroll content.
+        assert!(
+            layout.rect.min.y <= 900.0,
+            "chart top pushed below the first screen by an over-tall pity card: {:?}",
+            layout.rect
+        );
+        assert!(
+            layout.rect.max.y <= content_h.get() + 1.0,
+            "chart outside the scroll content: {:?} vs {:?}",
+            layout.rect,
+            content_h.get()
+        );
     }
 
     /// The reported bug: a Genshin reply arriving after switching to HSR
