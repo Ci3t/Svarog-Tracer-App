@@ -296,7 +296,6 @@ struct Loaded {
     game: Game,
     id: String,
     stats: BannerStats,
-    summary: String,
     /// Chart geometry, precomputed when the data lands (task 6) so frames
     /// never rebuild it.
     series: Vec<chart::ChartPoint>,
@@ -590,15 +589,6 @@ impl WarpTool {
         self.anim_elapsed_ms() < theme::ANIM_MS + 12.0 * theme::STAGGER_MS
     }
 
-    fn summary_of(&self, stats: &BannerStats) -> String {
-        format::summary(
-            stats,
-            Symbols {
-                star: self.symbols.star,
-            },
-        )
-    }
-
     /// Invalidate any in-flight fetch: its reply will carry an older `seq`
     /// and be ignored by `apply_msg`.
     fn invalidate_fetch(&mut self) {
@@ -707,12 +697,10 @@ impl WarpTool {
                 for warning in chart::chance_sanity_warnings(&stats) {
                     log::warn!("{warning}");
                 }
-                let summary = self.summary_of(&stats);
                 let loaded = Loaded {
                     game,
                     id: id.clone(),
                     stats: (*stats).clone(),
-                    summary,
                     series: chart::series(&stats),
                     peaks: Self::peak_rolls(&stats),
                     cache_age,
@@ -1728,14 +1716,12 @@ impl WarpTool {
                     for warning in chart::chance_sanity_warnings(&stats) {
                         log::warn!("{warning}");
                     }
-                    let summary = self.summary_of(&stats);
                     let series = chart::series(&stats);
                     let peaks = Self::peak_rolls(&stats);
                     let loaded = Loaded {
                         game,
                         id: id.to_string(),
                         stats,
-                        summary,
                         series,
                         peaks,
                         cache_age: None,
@@ -2134,8 +2120,9 @@ impl WarpTool {
         );
     }
 
-    /// right. Copy still copies exactly `loaded.summary` — the same string
-    /// as before the redesign.
+    /// Header: the banner title ("<name> · #id") plus the cache-protection
+    /// age note. The old [Copy summary] button was removed with the summary
+    /// string itself.
     fn show_header(&self, ui: &mut egui::Ui) {
         let Some(loaded) = self.loaded.as_ref() else {
             ui.label(
@@ -2155,16 +2142,6 @@ impl WarpTool {
                     .strong()
                     .color(theme::TEXT),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    egui::RichText::new("Copy summary").color(theme::TEXT).strong(),
-                )
-                .fill(theme::ACCENT)
-                .stroke(egui::Stroke::new(1.0, theme::ACCENT));
-                if theme::hand(ui.add(btn)).clicked() {
-                    ui.ctx().copy_text(loaded.summary.clone());
-                }
-            });
         });
         // Cache-protection path: the fresh response lost its histogram and
         // the cached one is shown instead. Say when it was updated.
@@ -2212,7 +2189,7 @@ impl WarpTool {
             }
             return cards;
         }
-        // Same cutoff rule as format::summary (NOTES.md): WuWa peaks are
+        // Same cutoff rule as NOTES.md: WuWa peaks are
         // measured against hard pity, everything else against soft pity.
         let window = stats.pity_window();
         let cutoff = if stats.game == Game::WuWa {
@@ -3688,7 +3665,6 @@ mod tests {
         let loaded = app.loaded.expect("per-key state must be restored");
         assert_eq!(loaded.game, Game::Genshin);
         assert_eq!(loaded.id, "300110");
-        assert!(!loaded.summary.is_empty());
 
         // And the HSR entry survived independently.
         assert_eq!(

@@ -432,7 +432,6 @@ pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{self, Symbols};
     use crate::model::{BannerType, detect_lucky_peaks};
 
     const SAMPLE: &str = include_str!("../../tests/fixtures/wuwa.html");
@@ -572,21 +571,6 @@ mod tests {
                 stats.pulls.get(&peak.roll).copied().unwrap_or(0)
             );
         }
-    }
-
-    #[test]
-    fn summary_string_format() {
-        let stats = parsed();
-        let text = format::summary(&stats, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — WuWa #100038"), "{text}");
-        assert!(text.contains("Total 5*: 239731"), "{text}");
-        assert!(!text.contains("Users:"), "{text}");
-        assert!(!text.contains("win rate"), "{text}");
-        assert!(text.contains("Median roll: 67"), "{text}");
-        assert!(text.contains("Soft pity rate (75-80): 3.46%"), "{text}");
-        assert!(text.contains("Lucky peaks:"), "{text}");
-        // Peaks below the hard-pity cutoff 80: 7, 26, 73 -> digits.
-        assert!(text.contains("Shortcut: 7 6 3"), "{text}");
     }
 
     #[test]

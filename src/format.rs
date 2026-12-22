@@ -1,8 +1,8 @@
-//! Summary string generation. The shortcut digits reproduce the exact
-//! reference format (WarpAnalyzer.tsx:525 `shortcutString`): the digits of
-//! `roll % 10` joined by single spaces.
+//! Shortcut-digit and sweep-path maths. The shortcut digits reproduce the
+//! exact reference format (WarpAnalyzer.tsx:525 `shortcutString`): the digits
+//! of `roll % 10` joined by single spaces.
 
-use crate::model::{BannerStats, Game, Peak, detect_lucky_peaks};
+use crate::model::Peak;
 
 #[derive(Clone, Copy)]
 pub struct Symbols {
@@ -71,99 +71,9 @@ pub fn sweep_path(peaks: &[Peak], cutoff: u32) -> Vec<SweepStep> {
     steps
 }
 
-/// Multi-line copyable summary. The "Shortcut:" line uses the exact reference
-/// format; other lines follow the format documented in NOTES.md.
-pub fn summary(stats: &BannerStats, symbols: Symbols) -> String {
-    // Site-change fallback (WuWa Dec-2026): no histogram, only aggregate
-    // totals. Never a red error; the copied string says so plainly.
-    if !stats.histogram_available {
-        let mut lines = vec![format!(
-            "Warp Analyzer — {} #{}",
-            stats.game.label(),
-            stats.banner_id
-        )];
-        let mut totals = format!("Total 5{}: {}", symbols.star, stats.total_pulls_5);
-        if stats.users > 0 {
-            totals.push_str(&format!("   Users: {}", stats.users));
-        }
-        for (label, value) in &stats.extra_totals {
-            totals.push_str(&format!("   {label}: {value}"));
-        }
-        lines.push(totals);
-        lines.push("Pity chart not available right now".to_string());
-        return lines.join("\n");
-    }
-
-    let window = stats.pity_window();
-    let peaks = detect_lucky_peaks(stats);
-    let cutoff = if stats.game == Game::WuWa {
-        window.hard_pity
-    } else {
-        window.soft_pity_start
-    };
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Warp Analyzer — {} #{}",
-        stats.game.label(),
-        stats.banner_id
-    ));
-
-    let mut totals = format!("Total 5{}: {}", symbols.star, stats.total_pulls_5);
-    if stats.users > 0 {
-        totals.push_str(&format!("   Users: {}", stats.users));
-    }
-    lines.push(totals);
-
-    if let Some(rate) = stats.win_rate() {
-        lines.push(format!("50/50 win rate: {}%", rate));
-    }
-
-    lines.push(format!(
-        "Median roll: {}   Soft pity rate (75-80): {:.2}%",
-        stats.median_roll(),
-        stats.soft_pity_rate()
-    ));
-
-    if peaks.is_empty() {
-        lines.push("Lucky peaks: none".to_string());
-    } else {
-        let peak_list = peaks
-            .iter()
-            .map(|peak| format!("{} ({:.2}%)", peak.roll, peak.chance * 100.0))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("Lucky peaks: {peak_list}"));
-    }
-
-    lines.push(format!("Shortcut: {}", shortcut_string(&peaks, cutoff)));
-
-    let steps = sweep_path(&peaks, cutoff);
-    if !steps.is_empty() {
-        let step_list = steps
-            .iter()
-            .map(|step| {
-                format!(
-                    "{}x1 -> {}x10 -> #{} ({:.1}%)",
-                    step.singles,
-                    step.x10s,
-                    step.lands_on,
-                    step.chance * 100.0
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" | ");
-        lines.push(format!("Sweep: {step_list}"));
-    }
-
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::BannerItem;
-    use std::collections::BTreeMap;
 
     fn peak(roll: u32, chance: f64) -> Peak {
         Peak {
@@ -203,72 +113,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn summary_contains_expected_lines() {
-        let mut pulls = BTreeMap::new();
-        let mut chance = BTreeMap::new();
-        for roll in 1..=90 {
-            pulls.insert(roll, 1);
-            chance.insert(roll, 0.01);
-        }
-        let stats = BannerStats {
-            game: Game::Hsr,
-            banner_id: "2142".into(),
-            total_pulls_5: 90,
-            users: 42,
-            count_win_5: 30,
-            count_lose_5: 12,
-            pulls,
-            chance,
-            items: vec![BannerItem {
-                name: "X".into(),
-                count: 1,
-            }],
-            histogram_available: true,
-            extra_totals: Vec::new(),
-        };
-        let text = summary(&stats, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — HSR #2142"), "{text}");
-        assert!(text.contains("Total 5*: 90   Users: 42"), "{text}");
-        assert!(text.contains("50/50 win rate: 71%"), "{text}");
-        assert!(text.contains("Median roll: 45"), "{text}");
-        assert!(text.contains("Shortcut:"), "{text}");
-        // WuWa has no users/win data: those lines must be absent.
-        let mut wuwa = stats.clone();
-        wuwa.game = Game::WuWa;
-        wuwa.users = 0;
-        wuwa.count_win_5 = 0;
-        wuwa.count_lose_5 = 0;
-        let wuwa_text = summary(&wuwa, Symbols { star: "*" });
-        assert!(!wuwa_text.contains("Users:"), "{wuwa_text}");
-        assert!(!wuwa_text.contains("win rate"), "{wuwa_text}");
-    }
-
-    /// Site-change fallback summary (WuWa Dec-2026): totals plus one plain
-    /// "not available" line, never the histogram-derived cards, never an error.
-    #[test]
-    fn partial_summary_shows_totals_and_fallback_line() {
-        let stats = BannerStats {
-            game: Game::WuWa,
-            banner_id: "100046".into(),
-            total_pulls_5: 32413,
-            users: 21915,
-            count_win_5: 0,
-            count_lose_5: 0,
-            pulls: BTreeMap::new(),
-            chance: BTreeMap::new(),
-            items: Vec::new(),
-            histogram_available: false,
-            extra_totals: vec![("Total 4*".into(), 199424)],
-        };
-        let text = summary(&stats, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — WuWa #100046"), "{text}");
-        assert!(text.contains("Total 5*: 32413   Users: 21915   Total 4*: 199424"), "{text}");
-        assert!(text.contains("Pity chart not available right now"), "{text}");
-        // No histogram-derived lines in the fallback.
-        assert!(!text.contains("Median roll"), "{text}");
-        assert!(!text.contains("Soft pity rate"), "{text}");
-        assert!(!text.contains("Lucky peaks"), "{text}");
-        assert!(!text.contains("Shortcut"), "{text}");
-    }
 }

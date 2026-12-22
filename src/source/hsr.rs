@@ -64,7 +64,6 @@ pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{self, Symbols};
     use crate::model::detect_lucky_peaks;
 
     const SAMPLE: &str = include_str!("../../tests/fixtures/hsr.json");
@@ -144,25 +143,6 @@ mod tests {
             );
             assert!(peak.roll >= 1 && peak.roll <= 90);
         }
-    }
-
-    #[test]
-    fn summary_string_format() {
-        let stats = parsed();
-        let text = format::summary(&stats, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — HSR #2142"), "{text}");
-        assert!(text.contains("Total 5*: 75156   Users: 43027"), "{text}");
-        assert!(text.contains("50/50 win rate: 57%"), "{text}");
-        assert!(text.contains("Median roll: 76"), "{text}");
-        assert!(text.contains("Soft pity rate (75-80): 49.65%"), "{text}");
-        assert!(
-            text.contains(
-                "13 (0.76%), 26 (0.73%), 39 (0.69%), 63 (0.70%), 74 (6.56%), 84 (49.73%)"
-            ),
-            "{text}"
-        );
-        // Peaks below the soft-pity cutoff 75: 13, 26, 39, 63, 74 -> digits.
-        assert!(text.contains("Shortcut: 3 6 9 3 4"), "{text}");
     }
 
     #[test]

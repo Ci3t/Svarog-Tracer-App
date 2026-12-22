@@ -179,7 +179,6 @@ pub fn parse(id: &str, raw: &str) -> Result<BannerStats, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{self, Symbols};
     use crate::model::{BannerType, detect_lucky_peaks};
 
     const CHARACTER_SAMPLE: &str = include_str!("../../tests/fixtures/genshin_300110.json");
@@ -266,26 +265,6 @@ mod tests {
         let weapon = parse("400109", WEAPON_SAMPLE).expect("parses");
         let rolls: Vec<u32> = detect_lucky_peaks(&weapon).iter().map(|p| p.roll).collect();
         assert_eq!(rolls, vec![10, 22, 36, 60, 74]);
-    }
-
-    #[test]
-    fn summary_strings() {
-        let character = parse("300110", CHARACTER_SAMPLE).expect("parses");
-        let text = format::summary(&character, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — Genshin #300110"), "{text}");
-        assert!(text.contains("Total 5*: 105978   Users: 42685"), "{text}");
-        assert!(text.contains("50/50 win rate: 95%"), "{text}");
-        assert!(text.contains("Median roll: 76"), "{text}");
-        // Peaks below cutoff 75: 8, 34 -> digits.
-        assert!(text.contains("Shortcut: 8 4"), "{text}");
-
-        let weapon = parse("400109", WEAPON_SAMPLE).expect("parses");
-        let text = format::summary(&weapon, Symbols { star: "*" });
-        assert!(text.contains("Warp Analyzer — Genshin #400109"), "{text}");
-        assert!(text.contains("Total 5*: 40063   Users: 29078"), "{text}");
-        assert!(text.contains("50/50 win rate: 98%"), "{text}");
-        // Peaks below cutoff 63: 10, 22, 36, 60 -> digits.
-        assert!(text.contains("Shortcut: 0 2 6 0"), "{text}");
     }
 
     #[test]
