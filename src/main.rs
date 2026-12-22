@@ -19,6 +19,7 @@ mod settings;
 mod source;
 mod strategy;
 mod theme;
+mod trace;
 mod tools;
 mod updater;
 

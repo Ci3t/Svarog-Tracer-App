@@ -28,6 +28,7 @@ use crate::format::{self, Symbols};
 use crate::model::{self, BannerStats, Game};
 use crate::pool;
 use crate::settings;
+use crate::trace;
 use crate::source;
 use crate::{own_data, strategy, theme};
 use crate::tools::Tool;
@@ -77,6 +78,9 @@ enum CheckMsg {
 struct CheckState {
     running: bool,
     rx: Option<mpsc::Receiver<CheckMsg>>,
+    /// When the running check started: the watchdog ends a check whose
+    /// worker never replies, so the spinner can never run forever (bug A).
+    started: Option<std::time::Instant>,
     /// Per-game gate: last completed check, list stamp it saw, backoff.
     gates: HashMap<Game, discovery::CheckGate>,
     /// True while the running check is the silent periodic one: an empty
@@ -371,6 +375,8 @@ pub struct WarpTool {
     startup_armed: bool,
     /// Toast after a check: (message, is_error). Dismissible with ×.
     check_toast: Option<(String, bool)>,
+    /// A check toast failed: its [Retry] button re-runs the check.
+    check_retry: bool,
     /// Persistent new-banner toast with Update/Dismiss buttons.
     new_toast: Option<NewToast>,
     /// True while a long toast is expanded via its "Details" button.
@@ -476,10 +482,12 @@ impl WarpTool {
             check: CheckState {
                 running: false,
                 rx: None,
+                started: None,
                 gates: HashMap::new(),
                 auto: false,
             },
             check_toast: None,
+            check_retry: false,
             new_toast: None,
             toast_expanded: false,
             dismissed_new: Vec::new(),
@@ -569,6 +577,8 @@ impl WarpTool {
         self.error = None;
         self.fetch_rx = Some(rx);
         pool::spawn(move || {
+            let t0 = trace::timer();
+            trace::log(&format!("fetch start game={game:?} id={id} seq={seq}"));
             // catch_unwind: a worker panic becomes a readable error reply
             // instead of a dead thread the UI would have to guess about.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -623,6 +633,11 @@ impl WarpTool {
                 },
                 Err(err) => FetchMsg::Err { seq, err },
             };
+            trace::log(&format!(
+                "fetch end game={game:?} id={id} seq={seq} result={} dur={}ms",
+                if matches!(msg, FetchMsg::Ok { .. }) { "ok" } else { "err" },
+                t0.elapsed_ms()
+            ));
             // Receiver may be dropped (window closed): ignore the send error.
             let _ = tx.send(msg);
         });
@@ -793,7 +808,9 @@ impl WarpTool {
         let tx = self.image_tx.clone();
         // Own the id so the worker thread satisfies the 'static bound.
         let id = id.to_string();
+        let t0 = trace::timer();
         pool::spawn(move || {
+            trace::log(&format!("imgresolve start game={game:?} id={id}"));
             let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let raw = cache::load(game, &id);
                 // Score candidate URLs by the banner's real name when the page
@@ -832,6 +849,11 @@ impl WarpTool {
                 .ok()
                 .and_then(|r| r.map(|(url, _)| url))
                 .unwrap_or_default();
+            trace::log(&format!(
+                "imgresolve end game={game:?} id={id} url={} dur={}ms",
+                if url.is_empty() { "none" } else { "found" },
+                t0.elapsed_ms()
+            ));
             let _ = tx.send(ImageMsg::Resolved {
                 game,
                 id: id.to_string(),
@@ -942,11 +964,17 @@ impl WarpTool {
             urls.extend(fallback.flatten());
             let referer = image_source::origin(game);
             let tx = self.image_tx.clone();
+            let t0 = trace::timer();
             pool::spawn(move || {
+                trace::log(&format!("img start game={game:?} id={id} urls={}", urls.len()));
                 for url in &urls {
                     if let Ok(body) = fetch::get_image(url, Some(referer))
                         && let Some(color) = decode_rgba(&body.bytes)
                     {
+                        trace::log(&format!(
+                            "img end game={game:?} id={id} result=ok url={url} dur={}ms",
+                            t0.elapsed_ms()
+                        ));
                         let _ = tx.send(ImageMsg::Ok {
                             key: key.clone(),
                             color,
@@ -954,6 +982,10 @@ impl WarpTool {
                         return;
                     }
                 }
+                trace::log(&format!(
+                    "img end game={game:?} id={id} result=err dur={}ms",
+                    t0.elapsed_ms()
+                ));
                 let _ = tx.send(ImageMsg::Err {
                     key,
                     game,
@@ -1383,9 +1415,13 @@ impl WarpTool {
         self.check.running = true;
         self.check.auto = auto;
         self.check.rx = Some(rx);
+        self.check.started = Some(std::time::Instant::now());
+        self.check_retry = false;
         let mut store = self.resolved.clone();
         let no_manifest = self.no_manifest;
         pool::spawn(move || {
+            let t0 = trace::timer();
+            trace::log(&format!("check start game={game:?} auto={auto}"));
             // catch_unwind: a worker panic becomes a Blocked reply, never a
             // dead thread the UI would have to guess about.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1397,6 +1433,9 @@ impl WarpTool {
                     wait: &std::thread::sleep,
                     verify: &verify,
                     no_manifest,
+                    // Overall budget: bounded spinner even on a slow site.
+                    deadline: std::time::Instant::now()
+                        + std::time::Duration::from_secs(CHECK_DEADLINE_SECS),
                 };
                 discovery::run_check(game, &list, &deps, &mut store)
             }))
@@ -1410,6 +1449,11 @@ impl WarpTool {
                 },
                 Err(err) => CheckMsg::Blocked { game, err, stamp },
             };
+            trace::log(&format!(
+                "check end game={game:?} auto={auto} result={} dur={}ms",
+                if matches!(msg, CheckMsg::Found { .. }) { "found" } else { "blocked" },
+                t0.elapsed_ms()
+            ));
             let _ = tx.send(msg);
         });
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -1446,13 +1490,36 @@ impl WarpTool {
             }
         }
         if waiting {
+            // Watchdog (bug A): a worker that never replies - hung request,
+            // starved pool - must not keep the spinner and the 5 Hz repaint
+            // alive forever. End the check honestly; a late reply, if it
+            // ever arrives, still merges through `apply_check`.
+            let hung = self
+                .check
+                .started
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(CHECK_WATCHDOG_SECS));
+            if hung {
+                self.check.rx = None;
+                self.check.running = false;
+                self.check.started = None;
+                trace::log("check watchdog: worker never replied");
+                self.check_toast = Some((
+                    "The banner check stopped responding".to_string(),
+                    true,
+                ));
+                self.check_retry = true;
+                return;
+            }
             self.check.rx = Some(rx);
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
         self.check.running = false;
+        self.check.started = None;
         if !received {
+            trace::log("check drain: channel disconnected with no reply");
             // Worker died before replying: honest wording, no backoff.
+            self.check_retry = true;
             self.check_toast = Some((
                 "The banner check stopped before finishing".to_string(),
                 true,
@@ -1552,6 +1619,7 @@ impl WarpTool {
                 let gate = self.check.gates.entry(game).or_default();
                 gate.backoff_until = now + discovery::BACKOFF_SECS;
                 gate.stamp = stamp;
+                self.check_retry = true;
                 self.check_toast = Some((format!("Banner check: {err}"), true));
             }
         }
@@ -1590,6 +1658,7 @@ impl WarpTool {
         }
         self.loading = false;
         if !received {
+            trace::log("fetch drain: channel disconnected with no reply");
             self.error = Some("the fetch stopped before returning a result".to_string());
         }
     }
@@ -1757,8 +1826,16 @@ impl WarpTool {
         self.codes_loading = true;
         let (tx, rx) = mpsc::channel();
         let url = src.api_url.to_string();
+        let game = self.selected_game;
         pool::spawn(move || {
-            let _ = tx.send(codes::fetch(&url));
+            let t0 = trace::timer();
+            let result = codes::fetch(&url);
+            trace::log(&format!(
+                "codes end game={game:?} result={} dur={}ms",
+                if result.is_ok() { "ok" } else { "err" },
+                t0.elapsed_ms()
+            ));
+            let _ = tx.send(result);
         });
         self.codes_rx = Some(rx);
     }
@@ -2651,8 +2728,9 @@ impl WarpTool {
     /// Small dismissible notification row (fetch error or check result).
     /// Long messages wrap and collapse to one truncated line with a "Details"
     /// expander (the full text is also in the hover tooltip); the × is always
-    /// visible. Returns true when the user clicked the ×.
-    fn toast_frame(&mut self, ui: &mut egui::Ui, msg: &str, is_err: bool) -> bool {
+    /// visible. Returns `(dismissed, retry)`; `retry` offers a [Retry]
+    /// button next to the × so a failed check or fetch can be re-run.
+    fn toast_frame(&mut self, ui: &mut egui::Ui, msg: &str, is_err: bool, retry: bool) -> (bool, bool) {
         let (fill, stroke, text) = if is_err {
             (theme::ERROR_BG, theme::ERROR_BORDER, theme::ERROR_TEXT)
         } else {
@@ -2663,6 +2741,7 @@ impl WarpTool {
         let long = msg.chars().count() > TOAST_INLINE_CHARS;
         let shown = toast_display(msg, self.toast_expanded);
         let mut dismissed = false;
+        let mut retry_clicked = false;
         egui::Frame::group(ui.style())
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, stroke))
@@ -2683,18 +2762,29 @@ impl WarpTool {
                             ui.ctx().request_repaint();
                         }
                     }
+                    if retry && theme::hand(ui.small_button("Retry")).clicked() {
+                        retry_clicked = true;
+                    }
                     if theme::hand(ui.small_button("\u{d7}")).clicked() {
                         dismissed = true;
                     }
                 });
             });
         ui.add_space(theme::GAP);
-        dismissed
+        (dismissed, retry_clicked)
     }
 }
 
 /// Longest toast message shown inline before it collapses to "Details".
 const TOAST_INLINE_CHARS: usize = 110;
+
+/// Overall budget of one banner check (bug A): probes and re-resolves stop
+/// at this point, so a slow site cannot stretch the spinner indefinitely.
+const CHECK_DEADLINE_SECS: u64 = 90;
+
+/// Watchdog for a check whose worker never replies at all (bug A): after
+/// this long the check ends with a readable error and a Retry button.
+const CHECK_WATCHDOG_SECS: u64 = 180;
 
 /// Text shown for a toast message. Long messages collapse to one truncated
 /// line (with an ellipsis) until the user expands them via "Details"; short
@@ -2764,6 +2854,7 @@ impl Tool for WarpTool {
         self.ensure_codes();
         self.drain_codes(ctx);
         if std::mem::take(&mut self.startup_armed) {
+            trace::log(&format!("check trigger=startup game={:?}", self.selected_game));
             self.start_check(ctx, self.selected_game, false);
         }
         // Task 4: silent periodic check every 15-20 minutes (random), never
@@ -2784,6 +2875,7 @@ impl Tool for WarpTool {
                 .unwrap_or(0);
             match discovery::check_action(now, &gate, stamp, discovery::CHECK_TTL_SECS) {
                 CheckAction::Run => {
+                    trace::log(&format!("check trigger=auto game={game:?}"));
                     self.check.auto = true;
                     self.start_check(ctx, game, true);
                 }
@@ -2954,15 +3046,27 @@ impl Tool for WarpTool {
         // inline at the top of the panel: an `egui::Area` in the Foreground
         // layer still painted under the chart in this build, so inline is
         // the only place the toasts can be trusted.
-        if let Some(err) = self.error.clone()
-            && self.toast_frame(ui, &err, true)
-        {
-            self.error = None;
+        if let Some(err) = self.error.clone() {
+            let (dismissed, retry) = self.toast_frame(ui, &err, true, true);
+            if retry {
+                let ctx = ui.ctx().clone();
+                self.start_fetch(&ctx);
+            }
+            if dismissed {
+                self.error = None;
+            }
         }
-        if let Some((msg, is_err)) = self.check_toast.clone()
-            && self.toast_frame(ui, &msg, is_err)
-        {
-            self.check_toast = None;
+        if let Some((msg, is_err)) = self.check_toast.clone() {
+            let (dismissed, retry) = self.toast_frame(ui, &msg, is_err, self.check_retry);
+            if retry {
+                self.check_retry = false;
+                let ctx = ui.ctx().clone();
+                self.start_check(&ctx, self.selected_game, false);
+            }
+            if dismissed {
+                self.check_toast = None;
+                self.check_retry = false;
+            }
         }
         // Task 4: persistent new-banner toast. [Update] keeps the cards in
         // the row (already merged with names + image URLs; their images load
@@ -3456,6 +3560,60 @@ mod tests {
         app.on_ready(&egui::Context::default());
         assert!(app.startup_armed, "on_ready must arm, not probe");
         assert!(!app.check.running, "no network check may start yet");
+    }
+
+    /// Bug A: the watchdog ends a check whose worker never replies: the
+    /// spinner stops, the channel is dropped, and an honest toast with a
+    /// Retry button replaces the endless "Checking..." state.
+    #[test]
+    fn watchdog_ends_a_check_that_never_replies() {
+        let mut app = WarpTool::new(symbols());
+        let (tx, rx) = mpsc::channel();
+        app.check.running = true;
+        app.check.rx = Some(rx);
+        app.check.started =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(300));
+        let _keep_alive = tx; // the worker is silent but its sender lives
+        app.drain_check(&egui::Context::default());
+        assert!(!app.check.running, "the watchdog must end the check");
+        assert!(app.check.rx.is_none(), "the channel must be dropped");
+        let (msg, is_err) = app.check_toast.clone().expect("failure toast");
+        assert!(is_err);
+        assert!(msg.contains("stopped responding"));
+        assert!(app.check_retry, "the toast must offer Retry");
+    }
+
+    /// Bug A: a second trigger while a check runs starts nothing - one check
+    /// per game at a time, no channel replacement, no spinner restart.
+    #[test]
+    fn a_second_check_trigger_while_running_is_a_noop() {
+        let mut app = WarpTool::new(symbols());
+        let (_tx, rx) = mpsc::channel();
+        app.check.running = true;
+        app.check.rx = Some(rx);
+        let before: *const mpsc::Receiver<CheckMsg> =
+            app.check.rx.as_ref().expect("channel installed");
+        app.start_check(&egui::Context::default(), Game::WuWa, false);
+        let after: *const mpsc::Receiver<CheckMsg> =
+            app.check.rx.as_ref().expect("channel unchanged");
+        assert!(std::ptr::eq(before, after), "no new channel may replace it");
+        assert!(app.check.running, "the running check is untouched");
+    }
+
+    /// Bug A: a failed check shows a short message with the real reason and
+    /// offers Retry (rule: failures never disappear silently).
+    #[test]
+    fn a_blocked_check_offers_retry() {
+        let mut app = WarpTool::new(symbols());
+        app.apply_check(CheckMsg::Blocked {
+            game: Game::WuWa,
+            err: "HTTP 403 from wuwatracker.com".to_string(),
+            stamp: 0,
+        });
+        assert!(app.check_retry, "a failed check offers Retry");
+        let (msg, is_err) = app.check_toast.clone().expect("failure toast");
+        assert!(is_err);
+        assert!(msg.contains("403"), "the toast carries the real reason");
     }
 
     /// The screenshot request selects its game and, like an interactive

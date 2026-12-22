@@ -306,6 +306,10 @@ pub struct CheckDeps<'a> {
     pub verify: &'a dyn Fn(&str) -> Result<(), String>,
     /// `--no-manifest`: skip the manifest steps, scrape the sites only.
     pub no_manifest: bool,
+    /// Overall budget for one check run. Every probe and re-resolve step
+    /// checks it first, so a slow or black-holed network can never stretch a
+    /// check into minutes of spinner (bug A: "stuck on Current banners").
+    pub deadline: std::time::Instant,
 }
 
 /// One full "check for new banners" run. HSR prefers the source's own banner
@@ -419,10 +423,17 @@ fn probe_check(
     let mut manifest: Option<image_source::Manifest> = None;
     let mut manifest_fetched = false;
     let mut found = Vec::new();
+    let mut deadline_hit = false;
     for (rule, first) in probe_plan(game, list) {
         let mut id = first;
         // At most 3 IDs ahead of the highest known; stop at the first miss.
         for _ in 0..3 {
+            // Overall budget: a slow site must not stretch the check into
+            // minutes of spinner (bug A). Stop probing and skip re-resolve.
+            if std::time::Instant::now() >= deps.deadline {
+                deadline_hit = true;
+                break;
+            }
             let url = config::url(game, &id);
             let raw = match (deps.fetch)(&url) {
                 Ok(raw) => raw,
@@ -512,6 +523,10 @@ fn probe_check(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     for entry in &list.entries {
+        if std::time::Instant::now() >= deps.deadline {
+            deadline_hit = true;
+            break;
+        }
         if entry.image_url.is_empty() || static_map.contains_key(&entry.id) {
             continue;
         }
@@ -559,6 +574,11 @@ fn probe_check(
             _ => {}
         }
         (deps.wait)(std::time::Duration::from_secs(1));
+    }
+    // A deadline with nothing found is a failure, not a "latest" verdict:
+    // say so honestly instead of claiming the list is current.
+    if deadline_hit && found.is_empty() {
+        return Err("the banner check ran out of time; try again".to_string());
     }
     Ok(found)
 }
@@ -748,6 +768,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -756,6 +777,73 @@ mod tests {
         assert_eq!(found[0].kind, BannerKind::Character);
         assert_eq!(found[1].id, "200046");
         assert_eq!(found[1].kind, BannerKind::Weapon);
+    }
+
+    /// Bug A: the overall deadline bounds a check on a slow or black-holed
+    /// network. A deadline already past means zero requests and an honest
+    /// error - never a false "latest" verdict and never minutes of spinner.
+    #[test]
+    fn probe_deadline_stops_before_fetching() {
+        let list = wuwa_list(&["100045", "200045"]);
+        let fetches = std::cell::Cell::new(0);
+        let fetch = |_: &str| -> Result<String, fetch::FetchError> {
+            fetches.set(fetches.get() + 1);
+            Err(fetch::FetchError::Http {
+                code: 404,
+                url: String::new(),
+            })
+        };
+        let deps = CheckDeps {
+            fetch: &fetch,
+            parse: &crate::source::parse,
+            wait: &|_| {},
+            verify: &|_| Ok(()),
+            no_manifest: false,
+            deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        };
+        let err = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
+            .expect_err("a deadline with nothing found is a failure");
+        assert!(err.contains("ran out of time"));
+        assert_eq!(fetches.get(), 0, "no request may start past the deadline");
+    }
+
+    /// Bug A: when the deadline lands mid-probe, what was already found is
+    /// kept (the rest retries on the next check) instead of being dropped.
+    #[test]
+    fn probe_deadline_keeps_what_was_found() {
+        let list = wuwa_list(&["100045"]);
+        let page = include_str!("../tests/fixtures/wuwa_100046.html");
+        // Counts banner page probes only: the manifest fetch is a separate,
+        // allowed request and must not mask a second probe.
+        let pages = std::cell::Cell::new(0);
+        let fetch = |url: &str| -> Result<String, fetch::FetchError> {
+            if url.ends_with("/100046") {
+                pages.set(pages.get() + 1);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                Ok(page.to_string())
+            } else {
+                Err(fetch::FetchError::Http {
+                    code: 404,
+                    url: url.to_string(),
+                })
+            }
+        };
+        let deps = CheckDeps {
+            fetch: &fetch,
+            parse: &crate::source::parse,
+            wait: &|_| {},
+            verify: &|_| Ok(()),
+            no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(30),
+        };
+        let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
+            .expect("partial results are kept");
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            pages.get(),
+            1,
+            "the second probe must not start past the deadline"
+        );
     }
 
     /// Bug #1: a list change (or app version change) invalidates the cached
@@ -866,6 +954,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -902,6 +991,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -936,6 +1026,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -959,6 +1050,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let result = run_check(Game::WuWa, &list, &deps, &mut ResolvedStore::default());
         assert!(result.is_err());
@@ -997,6 +1089,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::Hsr, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -1034,6 +1127,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let found = run_check(Game::Hsr, &list, &deps, &mut ResolvedStore::default())
             .expect("check ok");
@@ -1066,6 +1160,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let mut store = ResolvedStore::default();
         let found = run_check(Game::WuWa, &list, &deps, &mut store).expect("check ok");
@@ -1118,6 +1213,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         let mut store = ResolvedStore::default();
         let found = run_check(Game::WuWa, &list, &deps, &mut store).expect("check ok");
@@ -1155,6 +1251,7 @@ mod tests {
             wait: &|_| {},
             verify: &|_| Ok(()),
             no_manifest: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(90),
         };
         // Fresh record: skipped.
         let mut store = ResolvedStore::default();
