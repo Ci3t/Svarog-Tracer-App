@@ -195,8 +195,9 @@ fn install_logger() {
 }
 
 /// The app icon bytes, compiled in so the title bar / taskbar icon works no
-/// matter what the working directory is at runtime.
-const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+/// matter what the working directory is at runtime. Generated at build time
+/// from assets/svarog.webp (see build.rs).
+const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"));
 
 /// `--live-check`: for every current banner of every game, print game, id,
 /// strategy used, total pulls, histogram length, partial/full and cache age.
@@ -301,7 +302,8 @@ fn main() -> eframe::Result {
         .with_inner_size([width, height])
         // Spec: minimum window 1100x700.
         .with_min_inner_size([1100.0, 700.0]);
-    // Title bar + taskbar icon (assets/icon.png); skipped if it fails to decode.
+    // Title bar + taskbar icon (built from assets/svarog.webp); skipped if it
+    // fails to decode.
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

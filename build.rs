@@ -10,9 +10,80 @@
 
 fn main() {
     prerender_footer_icons();
+    generate_icons();
 
     #[cfg(windows)]
     windows_resources();
+}
+
+/// Rasterizes `assets/svarog.webp` into OUT_DIR at build time: a multi-size
+/// ICO (16-256 px) for the exe icon and a 256 px PNG for the runtime window
+/// icon (title bar / taskbar). Reruns whenever the source image changes.
+fn generate_icons() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".to_owned());
+    let src = format!("{}/assets/svarog.webp", manifest.replace('\\', "/"));
+    let Ok(img) = image::open(&src) else {
+        println!("cargo:warning=app icon {src} unreadable");
+        return;
+    };
+    let mut pngs = Vec::new();
+    for size in [16u32, 24, 32, 48, 64, 128, 256] {
+        let rgba = img
+            .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let mut buf = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut buf);
+        if image::ImageEncoder::write_image(
+            enc,
+            rgba.as_raw(),
+            size,
+            size,
+            image::ExtendedColorType::Rgba8,
+        )
+        .is_err()
+        {
+            println!("cargo:warning=app icon {size}px PNG encode failed");
+            return;
+        }
+        if size == 256
+            && let Err(e) = std::fs::write(format!("{out_dir}/icon.png"), &buf)
+        {
+            println!("cargo:warning=could not write icon.png: {e}");
+        }
+        pngs.push((size, buf));
+    }
+    if let Err(e) = std::fs::write(format!("{out_dir}/icon.ico"), write_ico(&pngs)) {
+        println!("cargo:warning=could not write icon.ico: {e}");
+    }
+    println!("cargo:rerun-if-changed=assets/svarog.webp");
+}
+
+/// Minimal ICO container: one header plus a 16-byte entry per size, each
+/// payload a PNG image (allowed by the format for every size on modern
+/// Windows). A 256 px entry stores width/height 0 per the spec.
+fn write_ico(pngs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 16 * pngs.len() + pngs.iter().map(|(_, d)| d.len()).sum::<usize>());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type 1 = icon
+    out.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * pngs.len() as u32;
+    for (size, data) in pngs {
+        let dim = if *size >= 256 { 0 } else { *size as u8 };
+        out.push(dim); // width
+        out.push(dim); // height
+        out.push(0); // color count
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += data.len() as u32;
+    }
+    for (_, data) in pngs {
+        out.extend_from_slice(data);
+    }
+    out
 }
 
 /// Rasterizes the Simple Icons SVGs (assets/icons/*.svg) into 16 px PNGs in
@@ -97,9 +168,9 @@ fn prerender_footer_icons() {
 #[cfg(windows)]
 fn windows_resources() {
     // Absolute, forward-slashed icon path: rc.exe resolves it regardless of
-    // the working directory it is invoked from.
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
-    let icon = format!("{}/assets/icon.ico", manifest.replace('\\', "/"));
+    // the working directory it is invoked from. Built from assets/svarog.webp.
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".to_owned());
+    let icon = format!("{out_dir}/icon.ico");
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon(&icon);
