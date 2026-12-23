@@ -1,16 +1,21 @@
 name: Banner notify
 
-# Discord new-banner notifier. Runs twice a day at 06:07 and 13:07
-# Asia/Jerusalem plus manual dispatch. GitHub cron is UTC-only, so the job
-# itself skips the UTC slot that does not match Jerusalem local time
-# (Israel: UTC+2 winter IST, UTC+3 summer IDT; the DST switch weeks can be
-# off by one hour, which is harmless for a banner check).
+# Discord new-banner notifier. Runs twice a day at 06:07 and 13:07 Israel
+# time: GitHub evaluates each schedule's cron in that schedule's own
+# `timezone`, so delayed or DST-shifted runs still fire at the local hour.
+# Manual dispatch also runs it.
+#
+# State (seen.json) lives only on the orphan branch `bot-state` and is
+# published through a throwaway git worktree: the main checkout never
+# switches branches, so an untracked seen.json in the workspace can never
+# clash with the checkout (the old in-place checkout failed with
+# "untracked working tree files would be overwritten by checkout").
 on:
   schedule:
-    - cron: "7 3 * * *"   # 06:07 IDT (summer)
-    - cron: "7 4 * * *"   # 06:07 IST (winter)
-    - cron: "7 10 * * *"  # 13:07 IDT
-    - cron: "7 11 * * *"  # 13:07 IST
+    - cron: "7 6 * * *"
+      timezone: "Asia/Jerusalem"
+    - cron: "7 13 * * *"
+      timezone: "Asia/Jerusalem"
   workflow_dispatch:
 
 permissions:
@@ -31,38 +36,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Pick the Jerusalem slot
-        id: slot
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          hour=$(date -u +%-H)
-          month=$(date -u +%-m)
-          # IDT (UTC+3) roughly late March to late October; IST (UTC+2) else.
-          if [ "$month" -ge 4 ] && [ "$month" -le 10 ]; then dst=3; else dst=2; fi
-          local=$(( (hour + dst) % 24 ))
-          if [ "$local" -eq 6 ] || [ "$local" -eq 13 ]; then
-            echo "slot UTC $hour = Jerusalem $local:07: run"
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "slot UTC $hour = Jerusalem $local:07: skip"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.slot.outputs.run == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: steps.slot.outputs.run == 'true'
 
       - name: Build bot
-        if: steps.slot.outputs.run == 'true'
         run: cargo build --release --features notify
 
       - name: Restore state from bot-state branch
-        if: steps.slot.outputs.run == 'true'
         shell: bash
         run: |
           git fetch origin bot-state || true
@@ -74,27 +54,54 @@ jobs:
           fi
 
       - name: Run bot
-        if: steps.slot.outputs.run == 'true'
         env:
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_MENTION: ${{ secrets.DISCORD_MENTION }}
         run: ./target/release/svarog-notify.exe --state seen.json
 
-      - name: Push state to bot-state branch
-        if: always() && steps.slot.outputs.run == 'true'
+      # Runs even when the bot step failed: the bot persists failure streaks
+      # before exiting, and a missing/unchanged file simply publishes nothing.
+      # A failed push fails the whole run.
+      - name: Publish state to bot-state branch
+        if: always()
         shell: bash
         run: |
-          if [ ! -f seen.json ]; then echo "no state to push"; exit 0; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
-            git fetch origin bot-state:bot-state
-            git checkout bot-state
-          else
-            git checkout --orphan bot-state
-            git rm -r --cached -q .
+          set -euo pipefail
+          # windows-latest checks out with core.autocrlf=true; the copied
+          # seen.json is LF, which would read as "modified" and make the
+          # commit a no-op that fails. Keep every git call byte-exact.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=core.autocrlf
+          export GIT_CONFIG_VALUE_0=false
+          if [ ! -f seen.json ]; then
+            echo "no state file to publish"
+            exit 0
           fi
-          git add seen.json
-          git commit -m "bot state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          git push origin bot-state
+          # A detached worktree on a throwaway path: the main checkout never
+          # changes branch, and no local branch name can be locked by a
+          # leftover worktree. Any failure aborts before anything is committed.
+          git fetch origin bot-state 2>/dev/null || \
+            echo "warning: could not fetch bot-state; falling back to local ref"
+          if git rev-parse --verify --quiet origin/bot-state >/dev/null; then
+            base=origin/bot-state
+          else
+            base=$(git mktree </dev/null)
+          fi
+          root=$(mktemp -d)
+          wt="$root/wt"
+          git worktree add --detach "$wt" "$base"
+          cp seen.json "$wt/seen.json"
+          cd "$wt"
+          if [ -n "$(git status --porcelain -- seen.json)" ]; then
+            git add seen.json
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "bot state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          else
+            echo "state unchanged; nothing to commit"
+          fi
+          git push origin HEAD:refs/heads/bot-state || {
+            echo "push to bot-state failed"; exit 1; }
+          cd - >/dev/null
+          git worktree remove --force "$wt" || true
