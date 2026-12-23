@@ -109,6 +109,19 @@ fn run(state_path: &std::path::Path, dry_run: bool) -> Result<notifybot::RunRepo
     notifybot::run(state.as_ref(), state_path, &deps, &mut sender, mention.as_deref(), now)
 }
 
+/// `allowed_mentions` for the POST. Discord rejects `parse: ["users"]`
+/// together with an explicit `users` list (error 50035, mutually exclusive),
+/// so the two cases get different shapes: an explicit allowlist when we
+/// mention someone, otherwise `parse: []` so a stray `@everyone` in a scraped
+/// banner name can never ping the channel.
+pub fn allowed_mentions(users: &[String]) -> serde_json::Value {
+    if users.is_empty() {
+        serde_json::json!({ "parse": [] })
+    } else {
+        serde_json::json!({ "users": users })
+    }
+}
+
 /// POST one message to the configured channel. The token never leaves this
 /// function: no logging, no state, no error text carrying it.
 fn discord_post(content: &str) -> Result<(), SendFail> {
@@ -128,7 +141,7 @@ fn discord_post(content: &str) -> Result<(), SendFail> {
         .unwrap_or_default();
     let body = serde_json::json!({
         "content": content,
-        "allowed_mentions": { "parse": ["users"], "users": users },
+        "allowed_mentions": allowed_mentions(&users),
     });
     let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
     // Keep 4xx/5xx as Ok responses so Discord's own rejection body
@@ -162,5 +175,22 @@ fn discord_post(content: &str) -> Result<(), SendFail> {
             Err(SendFail::Other(format!("http {code}: {detail}")))
         }
         Err(other) => Err(SendFail::Other(other.to_string())),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::allowed_mentions;
+
+    /// Discord error 50035: `parse: ["users"]` together with an explicit
+    /// `users` list is rejected as mutually exclusive. Each shape must carry
+    /// exactly one of the two.
+    #[test]
+    fn allowed_mentions_never_combines_parse_and_users() {
+        let empty = allowed_mentions(&[]);
+        assert_eq!(empty, serde_json::json!({ "parse": [] }));
+        assert!(empty.get("users").is_none());
+        let with = allowed_mentions(&["123".to_string()]);
+        assert_eq!(with, serde_json::json!({ "users": ["123"] }));
+        assert!(with.get("parse").is_none());
     }
 }
