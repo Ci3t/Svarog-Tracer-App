@@ -8,7 +8,7 @@
       ],
       "fail_streak": 0,
       "fail_notified": false,
-      "last_run": 1798012802
+      "last_run": 1798014727
     },
     "hsr": {
       "seen": [
@@ -31,7 +31,7 @@
       ],
       "fail_streak": 0,
       "fail_notified": false,
-      "last_run": 1798012802
+      "last_run": 1798014727
     },
     "wuwa": {
       "seen": [
@@ -45,7 +45,7 @@
       ],
       "fail_streak": 0,
       "fail_notified": false,
-      "last_run": 1798012802
+      "last_run": 1798014727
     }
   }
 }
