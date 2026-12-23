@@ -21,6 +21,14 @@ pub trait Tool {
     /// Main content rendered in the central panel while this tool is active.
     fn ui(&mut self, _ui: &mut egui::Ui) {}
 
+    /// Preset the banner kind filter (`--filter`, proof screenshots only).
+    fn preset_banner_filter(
+        &mut self,
+        _game: crate::model::Game,
+        _filter: crate::tools::warp::BannerFilter,
+    ) {
+    }
+
     /// `--screenshot <game> <id>` hook (task 6): load the view for this
     /// game/id without any user interaction. Returns true if the tool took
     /// ownership of the request.

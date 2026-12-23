@@ -444,13 +444,17 @@ pub struct WarpTool {
     codes_retry_at: u64,
 }
 
-/// Kind filter above the banner row: All | Characters | Weapons.
+/// Kind filter above the banner row: All | Characters | Weapons | Collab
+/// (the Collab tab shows only for games whose current set has collabs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-enum BannerFilter {
+pub enum BannerFilter {
     #[default]
     All,
     Characters,
     Weapons,
+    /// Only banners marked collab in `config::is_collab` (explicit source
+    /// data). Collab banners still show under All/Characters/Weapons.
+    Collab,
 }
 
 impl BannerFilter {
@@ -467,6 +471,17 @@ impl BannerFilter {
             BannerFilter::Weapons => {
                 matches!(kind, banners::BannerKind::Weapon | banners::BannerKind::LightCone)
             }
+            BannerFilter::Collab => true,
+        }
+    }
+
+    /// `keeps` plus the collab check: the Collab tab keeps only banners
+    /// marked collab in the config table; every other tab is unaffected, so
+    /// collabs still appear under All/Characters/Weapons.
+    fn keeps_entry(&self, game: Game, kind: banners::BannerKind, id: &str) -> bool {
+        match self {
+            BannerFilter::Collab => config::is_collab(game, id),
+            other => other.keeps(kind),
         }
     }
 }
@@ -722,6 +737,25 @@ impl WarpTool {
         }
     }
 
+    /// True when the game's saved list holds at least one collab banner:
+    /// the Collab tab only shows for such games.
+    fn list_has_collab(&self, game: Game) -> bool {
+        self.banner_lists
+            .get(&game)
+            .is_some_and(|list| list.entries.iter().any(|e| config::is_collab(game, &e.id)))
+    }
+
+    /// Stored filter, falling back to All when the game has no collab
+    /// banners (the tab is hidden there).
+    fn effective_filter(&self, game: Game) -> BannerFilter {
+        let filter = self.banner_filter.get(&game).copied().unwrap_or_default();
+        if filter == BannerFilter::Collab && !self.list_has_collab(game) {
+            BannerFilter::All
+        } else {
+            filter
+        }
+    }
+
     /// The saved list for `game`, loaded from disk or seeded from the static
     /// TS config on first use. Never overwrites an existing file.
     fn ensure_banner_list(&mut self, game: Game) {
@@ -755,14 +789,16 @@ impl WarpTool {
         // card replaces the "Viewing" one — never both.
         if let Some(entries) = self.custom.get(&game) {
             for entry in entries {
-                if filter.keeps(entry.kind) && !list.has(&entry.id) {
+                if filter.keeps_entry(game, entry.kind, &entry.id) && !list.has(&entry.id) {
                     out.push((entry.clone(), Some("Viewing")));
                 }
             }
         }
         let mut pushed: Vec<String> = Vec::new();
         for entry in &list.entries {
-            if !filter.keeps(entry.kind) || pushed.iter().any(|id| id == entry.id.as_str()) {
+            if !filter.keeps_entry(game, entry.kind, &entry.id)
+                || pushed.iter().any(|id| id == entry.id.as_str())
+            {
                 continue;
             }
             pushed.push(entry.id.clone());
@@ -774,7 +810,7 @@ impl WarpTool {
                 None
             };
             if let Some(weapon) = paired_weapon.filter(|w| {
-                filter.keeps(w.kind) && !pushed.iter().any(|id| id == &w.id)
+                filter.keeps_entry(game, w.kind, &w.id) && !pushed.iter().any(|id| id == &w.id)
             }) {
                 let tag = weapon.is_new.then_some("New");
                 pushed.push(weapon.id.clone());
@@ -1113,17 +1149,18 @@ impl WarpTool {
             });
         });
         ui.add_space(6.0);
-        // Kind filter, remembered per game (default All).
-        let filter = self
-            .banner_filter
-            .get(&self.selected_game)
-            .copied()
-            .unwrap_or_default();
+        // Kind filter, remembered per game (default All). The Collab tab
+        // shows only while the game's current set has a collab banner.
+        let filter = self.effective_filter(self.selected_game);
+        let mut options: Vec<(BannerFilter, &'static str)> = BannerFilter::ALL.to_vec();
+        if self.list_has_collab(self.selected_game) {
+            options.push((BannerFilter::Collab, "Collab"));
+        }
         ui.horizontal(|ui| {
-            for (option, label) in BannerFilter::ALL {
-                let resp = theme::hand(ui.selectable_label(filter == option, label));
+            for (option, label) in &options {
+                let resp = theme::hand(ui.selectable_label(filter == *option, *label));
                 if resp.clicked() {
-                    self.banner_filter.insert(self.selected_game, option);
+                    self.banner_filter.insert(self.selected_game, *option);
                 }
                 ui.add_space(6.0);
             }
@@ -1693,6 +1730,14 @@ impl WarpTool {
         }
         self.selected_game = game;
         self.invalidate_fetch();
+        // The Collab tab only exists for games whose current set has a
+        // collab banner; switching to a game without one falls back to All.
+        self.ensure_banner_list(game);
+        if self.banner_filter.get(&game) == Some(&BannerFilter::Collab)
+            && !self.list_has_collab(game)
+        {
+            self.banner_filter.insert(game, BannerFilter::All);
+        }
         self.error = None;
         let id = self.banner_id.trim().to_string();
         self.loaded = self.store.get(&(game, id)).cloned();
@@ -3148,6 +3193,11 @@ impl Tool for WarpTool {
             });
     }
 
+    /// `--filter` (proof screenshots): preset the kind filter for a game.
+    fn preset_banner_filter(&mut self, game: Game, filter: BannerFilter) {
+        self.banner_filter.insert(game, filter);
+    }
+
     fn on_screenshot_request(&mut self, game: Game, id: &str) -> bool {
         self.load_cached(game, id);
         self.note_custom(game, id);
@@ -3906,6 +3956,45 @@ mod tests {
             "WuWa filter must not leak from HSR"
         );
         assert!(wuwa.iter().any(|(e, _)| e.id == "100045"));
+    }
+
+    /// Collab tab: visible only for games whose current set holds a collab
+    /// banner, keeps only collab-marked IDs (explicit config table, never
+    /// name guessing), collabs still show under the other tabs, and a game
+    /// without collabs falls back to All.
+    #[test]
+    fn collab_filter_tab_and_rows() {
+        cache::use_test_dir("collab_filter");
+        let mut app = WarpTool::new(symbols());
+        app.ensure_banner_list(Game::Hsr);
+        app.ensure_banner_list(Game::Genshin);
+        assert!(
+            app.list_has_collab(Game::Hsr),
+            "the HSR seed carries the Fate collabs"
+        );
+        assert!(
+            !app.list_has_collab(Game::Genshin),
+            "Genshin has no collab banners"
+        );
+        app.banner_lists.get_mut(&Game::Hsr).expect("seeded").entries = vec![
+            test_entry("2148", banners::BannerKind::Character),
+            test_entry("5001", banners::BannerKind::Character),
+            test_entry("6001", banners::BannerKind::LightCone),
+        ];
+        app.banner_filter.insert(Game::Hsr, BannerFilter::Collab);
+        let rows = app.row_entries(Game::Hsr);
+        let ids: Vec<&str> = rows.iter().map(|(e, _)| e.id.as_str()).collect();
+        assert_eq!(ids, ["5001", "6001"], "Collab tab keeps only collabs");
+        // Collabs still appear under the other tabs.
+        app.banner_filter.insert(Game::Hsr, BannerFilter::Characters);
+        let rows = app.row_entries(Game::Hsr);
+        let ids: Vec<&str> = rows.iter().map(|(e, _)| e.id.as_str()).collect();
+        assert_eq!(ids, ["2148", "5001"]);
+        // Genshin (no collabs): Collab falls back to All; HSR keeps Collab.
+        app.banner_filter.insert(Game::Hsr, BannerFilter::Collab);
+        app.banner_filter.insert(Game::Genshin, BannerFilter::Collab);
+        assert_eq!(app.effective_filter(Game::Genshin), BannerFilter::All);
+        assert_eq!(app.effective_filter(Game::Hsr), BannerFilter::Collab);
     }
 
     /// Regression (bug #1): a saved list that only knows 100045/200045 must

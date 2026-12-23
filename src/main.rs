@@ -31,10 +31,33 @@ fn parse_screenshot_args() -> Option<(app::ScreenshotReq, (f32, f32))> {
     if args.first().map(String::as_str) != Some("--screenshot") {
         return None;
     }
-    let usage =
-        "usage: --screenshot <hsr|genshin|wuwa> <banner-id> [out.png] [WxH] [--wait-check]";
-    let game = args
-        .get(1)
+    let usage = "usage: --screenshot <hsr|genshin|wuwa> <banner-id> [out.png] [WxH] [--wait-check] [--filter all|characters|weapons|collab]";
+    // Positional args only: flags (`--wait-check`) and `--filter <value>`
+    // never occupy a positional slot.
+    let mut positional: Vec<String> = Vec::new();
+    let mut filter_arg: Option<String> = None;
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            filter_arg = Some(arg.clone());
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--filter" => skip_next = true,
+            "--wait-check" => {}
+            other => positional.push(other.to_string()),
+        }
+    }
+    let filter = filter_arg.and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "all" => Some(tools::warp::BannerFilter::All),
+        "characters" => Some(tools::warp::BannerFilter::Characters),
+        "weapons" => Some(tools::warp::BannerFilter::Weapons),
+        "collab" => Some(tools::warp::BannerFilter::Collab),
+        _ => None,
+    });
+    let game = positional
+        .first()
         .and_then(|s| match s.to_ascii_lowercase().as_str() {
             "hsr" => Some(model::Game::Hsr),
             "genshin" => Some(model::Game::Genshin),
@@ -45,12 +68,12 @@ fn parse_screenshot_args() -> Option<(app::ScreenshotReq, (f32, f32))> {
             eprintln!("{usage}");
             std::process::exit(2);
         });
-    let id = args.get(2).cloned().unwrap_or_else(|| {
+    let id = positional.get(1).cloned().unwrap_or_else(|| {
         eprintln!("{usage}");
         std::process::exit(2);
     });
-    let out = args
-        .get(3)
+    let out = positional
+        .get(2)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::PathBuf::from(format!(
@@ -59,8 +82,8 @@ fn parse_screenshot_args() -> Option<(app::ScreenshotReq, (f32, f32))> {
                 id
             ))
         });
-    // Optional 4th arg: render size `WxH` (default 1600x900).
-    let size = args.get(4).and_then(|s| s.split_once('x')).and_then(|(w, h)| {
+    // Optional 4th positional: render size `WxH` (default 1600x900).
+    let size = positional.get(3).and_then(|s| s.split_once('x')).and_then(|(w, h)| {
         let (w, h) = (w.parse().ok()?, h.parse().ok()?);
         Some((w, h))
     });
@@ -74,6 +97,7 @@ fn parse_screenshot_args() -> Option<(app::ScreenshotReq, (f32, f32))> {
             out,
             stage: 0,
             wait_check,
+            filter,
             gate_start: if wait_check {
                 Some(std::time::Instant::now())
             } else {

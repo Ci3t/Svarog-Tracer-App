@@ -24,6 +24,9 @@ pub struct ScreenshotReq {
     /// `--wait-check`: hold the capture until the tool's silent startup
     /// banner check finishes, so proof shots show its toast.
     pub wait_check: bool,
+    /// `--filter <all|characters|weapons|collab>`: preset the banner kind
+    /// filter for the proof screenshot.
+    pub filter: Option<crate::tools::warp::BannerFilter>,
     /// When the render began; bounds the wait (max 45 s).
     pub gate_start: Option<std::time::Instant>,
 }
@@ -487,6 +490,9 @@ impl eframe::App for App {
             && req.stage == 0
         {
             for tool in &mut self.tools {
+                if let Some(filter) = req.filter {
+                    tool.preset_banner_filter(req.game, filter);
+                }
                 tool.on_screenshot_request(req.game, &req.id);
             }
             req.stage = 1;

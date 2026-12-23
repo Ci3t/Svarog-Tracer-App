@@ -69,6 +69,11 @@ pub struct GameConfig {
     pub pair: Option<(&'static str, &'static str, usize)>,
     /// Redeem codes source. `None` hides the codes strip (WuWa today).
     pub codes: Option<CodesSource>,
+    /// Explicitly marked collaboration banner IDs, taken from source data
+    /// (HSR: the TS `createHsrList` Fate collab family; WuWa:
+    /// `createWuWaCollabList`), never guessed from names. Empty where the
+    /// source lists no collabs (Genshin).
+    pub collab_ids: &'static [&'static str],
 }
 
 /// Where a game's redeem codes come from and where [Redeem] opens.
@@ -78,6 +83,12 @@ pub struct CodesSource {
     pub api_url: &'static str,
     /// Official gift page; `{code}` is replaced with the code.
     pub redeem_url: &'static str,
+}
+
+/// True when `id` is a collaboration banner of `game` per the explicit
+/// `collab_ids` table (source data, never guessed from names).
+pub fn is_collab(game: Game, id: &str) -> bool {
+    for_game(game).collab_ids.contains(&id)
 }
 
 /// The ID paired with `id` in `game` (character <-> exclusive weapon), or
@@ -130,6 +141,9 @@ const HSR: GameConfig = GameConfig {
         api_url: "https://hoyo-codes.seria.moe/codes?game=hkrpg",
         redeem_url: "https://hsr.hoyoverse.com/gift?code={code}",
     }),
+    // Fate/Stay Night collabs: the TS `createHsrList` collab characters
+    // (5001-5004) and light cones (6001-6004), ported in `banners.rs`.
+    collab_ids: &["5001", "5002", "5003", "5004", "6001", "6002", "6003", "6004"],
 };
 
 const GENSHIN: GameConfig = GameConfig {
@@ -173,6 +187,8 @@ const GENSHIN: GameConfig = GameConfig {
         api_url: "https://hoyo-codes.seria.moe/codes?game=genshin",
         redeem_url: "https://genshin.hoyoverse.com/en/gift?code={code}",
     }),
+    // The paimon.moe banner list and the TS config carry no Genshin collabs.
+    collab_ids: &[],
 };
 
 const WUWA: GameConfig = GameConfig {
@@ -209,6 +225,8 @@ const WUWA: GameConfig = GameConfig {
     pair: Some(("1000", "2000", 2)),
     // wuwatracker exposes no redeem codes: the strip stays hidden.
     codes: None,
+    // Permanent collabs from `createWuWaCollabList` (banners.rs port).
+    collab_ids: &["1000001", "1100001"],
 };
 
 pub fn for_game(game: Game) -> &'static GameConfig {
