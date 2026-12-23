@@ -82,6 +82,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::publish step failed at line $LINENO: $BASH_COMMAND"' ERR
           # windows-latest checks out with core.autocrlf=true; the copied
           # seen.json is LF, which would read as "modified" and make the
           # commit a no-op that fails. Keep every git call byte-exact.
