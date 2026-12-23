@@ -487,13 +487,11 @@ impl BannerFilter {
 }
 
 /// Manual pity editor state (bug B): lives in the tool so the text buffer
-/// and the checkbox are initialised once when the editor opens and are
-/// never re-derived from the saved state every frame.
+/// is initialised once when the editor opens and is never re-derived from
+/// the saved state every frame.
 struct PityEditor {
     /// Raw text of the 5★ pity field; parsed on Save.
     text: String,
-    /// "5★ guaranteed (next 5★ is the featured one)" checkbox.
-    guaranteed: bool,
 }
 
 impl WarpTool {
@@ -2477,9 +2475,6 @@ impl WarpTool {
                                     .size(18.0)
                                     .color(theme::TEXT),
                             );
-                            for tag in own_data::guarantee_tags(&state) {
-                                ui.label(egui::RichText::new(tag).color(theme::ACCENT));
-                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2584,17 +2579,14 @@ impl WarpTool {
                     .as_ref()
                     .map(|s| s.pity_5.to_string())
                     .unwrap_or_default(),
-                guaranteed: self.own_pity.as_ref().and_then(|s| s.guaranteed_5) == Some(true),
             })
         };
     }
 
-    /// Manual pity editor: numeric field (Enter saves, Esc cancels), one
-    /// "5★ guaranteed" checkbox, and Save disabled until the value is a
-    /// plain number in `0..=(hard - 1)`.
+    /// Manual pity editor: numeric field (Enter saves, Esc cancels), and
+    /// Save disabled until the value is a plain number in `0..=(hard - 1)`.
     fn own_pity_editor(&mut self, ui: &mut egui::Ui, game: Game, pool: &str, hard5: u32) {
         let mut save_value: Option<u32> = None;
-        let mut guaranteed_saved = false;
         let mut close = false;
         if let Some(ed) = self.pity_edit.as_mut() {
             ui.add_space(6.0);
@@ -2617,14 +2609,6 @@ impl WarpTool {
             if let Some(msg) = invalid {
                 ui.label(egui::RichText::new(msg).color(theme::MUTED));
             }
-            let mut guaranteed = ed.guaranteed;
-            if ui
-                .checkbox(&mut guaranteed, "5★ guaranteed (next 5★ is the featured one)")
-                .changed()
-            {
-                ed.guaranteed = guaranteed;
-            }
-            guaranteed_saved = ed.guaranteed;
             let mut save_clicked = false;
             let mut cancel_clicked = false;
             ui.horizontal(|ui| {
@@ -2654,7 +2638,6 @@ impl WarpTool {
         let state = own_data::PityState {
             pity_5: value,
             hard_pity_5: hard5,
-            guaranteed_5: Some(guaranteed_saved),
             updated_at: 0,
             source: "manual".to_string(),
         };
@@ -3594,6 +3577,10 @@ mod tests {
     /// 900px-tall window.
     #[test]
     fn own_pity_card_never_swallows_scroll_height() {
+        // Isolate the pity store: the developer machine may have a real
+        // `hsr:character` entry in pity.json, which would make the
+        // unset-pity assertion below fail.
+        own_data::use_test_dir("scroll_height");
         let ctx = egui::Context::default();
         let mut app = WarpTool::new(symbols());
         for b in banners::current_banners(Game::Hsr) {

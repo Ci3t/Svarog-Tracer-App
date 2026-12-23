@@ -15,6 +15,7 @@
 //! A failed poll yields `Unknown` ("Status unavailable", grey), never red.
 
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context, Pos2, RichText, Stroke, Ui};
@@ -147,33 +148,48 @@ pub fn parse_gql(json: &str) -> Option<TwitchState> {
     })
 }
 
-/// Tier 2: decapi.me uptime text ("iciet is offline" vs an uptime string).
+/// Tier 2: decapi.me uptime text. Only recognised answers count: "offline"
+/// or a live/uptime phrase or an `h:mm:ss` uptime figure. Error bodies
+/// (rate limits, HTML, anything unrecognised) stay `None` — never guessed.
 pub fn parse_decapi(text: &str) -> Option<TwitchState> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(if trimmed.to_ascii_lowercase().contains("offline") {
-        TwitchState::Offline
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("offline") {
+        return Some(TwitchState::Offline);
+    }
+    // Live evidence: a "live" phrase or an uptime clock like 1:23:45.
+    let has_clock = {
+        let bytes = lower.as_bytes();
+        (1..bytes.len().saturating_sub(4)).any(|i| {
+            bytes[i] == b':'
+                && bytes[i + 3] == b':'
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 4].is_ascii_digit()
+        })
+    };
+    if lower.contains("live") || has_clock {
+        Some(TwitchState::Live)
     } else {
-        TwitchState::Live
-    })
+        None
+    }
 }
 
-/// Tier 3: channel page. The real probe returned an empty body, so an empty
-/// or tiny body stays `None` instead of guessing.
+/// Tier 3: channel page. Only an explicit live marker answers `Live`; every
+/// other body (empty, tiny, challenge page, unrecognised shell) stays `None`
+/// so the footer shows "Status unavailable" instead of guessing Offline.
 pub fn parse_page(html: &str) -> Option<TwitchState> {
     let trimmed = html.trim();
     if trimmed.len() < 1024 {
         return None;
     }
-    Some(
-        if trimmed.contains("live-badge") || trimmed.contains("player-overlay") {
-            TwitchState::Live
-        } else {
-            TwitchState::Offline
-        },
-    )
+    if trimmed.contains("live-badge") || trimmed.contains("player-overlay") {
+        Some(TwitchState::Live)
+    } else {
+        None
+    }
 }
 
 fn gql_status() -> Option<TwitchState> {
@@ -215,22 +231,46 @@ fn fetch_status() -> TwitchState {
 
 /// Background poller: one check on start, then every 2 minutes while the app
 /// is open. A panicking poll becomes `Unknown`, never a dead thread.
+///
+/// Scheduling invariants (regression-tested): the startup poll is spawned
+/// once and is not repeated when its reply lands; at most one poll is in
+/// flight (a slow poll blocks the next spawn); the interval restarts from
+/// the moment a reply arrives, so results never pile up.
 pub struct TwitchPoller {
     rx: Option<mpsc::Receiver<TwitchState>>,
     last: TwitchState,
     next_poll: Instant,
     override_state: Option<TwitchState>,
+    poll: Arc<dyn Fn() -> TwitchState + Send + Sync>,
+    interval: Duration,
+    /// Polls started, incremented synchronously in `spawn` (tests read it
+    /// without racing the worker thread).
+    spawns: usize,
 }
 
 impl TwitchPoller {
     /// `override_state` comes from the `--twitch live|offline` debug flag;
     /// with it set no requests are made.
     pub fn new(override_state: Option<TwitchState>) -> Self {
+        Self::with_source(override_state, fetch_status, Duration::from_secs(POLL_SECS))
+    }
+
+    fn with_source<F>(
+        override_state: Option<TwitchState>,
+        poll: F,
+        interval: Duration,
+    ) -> Self
+    where
+        F: Fn() -> TwitchState + Send + Sync + 'static,
+    {
         let mut me = Self {
             rx: None,
             last: TwitchState::Unknown,
             next_poll: Instant::now(),
             override_state,
+            poll: Arc::new(poll),
+            interval,
+            spawns: 0,
         };
         if override_state.is_none() {
             me.spawn();
@@ -239,45 +279,57 @@ impl TwitchPoller {
     }
 
     fn spawn(&mut self) {
+        self.spawns += 1;
         let (tx, rx) = mpsc::channel();
+        let poll = Arc::clone(&self.poll);
         crate::pool::spawn(move || {
-            let state = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch_status))
+            let state = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || poll()))
                 .unwrap_or(TwitchState::Unknown);
             let _ = tx.send(state);
         });
         self.rx = Some(rx);
+        // The cycle restarts at spawn time; a fast reply must not trigger an
+        // immediate second poll (next_poll used to sit in the past).
+        self.next_poll = Instant::now() + self.interval;
     }
 
     pub fn state(&self) -> TwitchState {
         self.override_state.unwrap_or(self.last)
     }
 
-    /// Drain finished polls and keep the LIVE pulse animating. Returns true
-    /// while the UI should repaint again soon.
-    pub fn drain(&mut self, ctx: &Context) {
+    /// Receive finished polls and schedule the next one. `drain` wraps this
+    /// with the repaint requests so tests can drive it without a Context.
+    fn tick(&mut self) {
         if self.override_state.is_some() {
             return;
         }
         if let Some(rx) = self.rx.as_ref() {
             match rx.try_recv() {
-                Ok(state) => {
-                    self.last = state;
-                    self.rx = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.last = TwitchState::Unknown;
-                    self.rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(250));
-                    return;
-                }
+                Ok(state) => self.last = state,
+                // A worker died without replying: stay Unknown and restart
+                // the cycle instead of respawning every frame.
+                Err(mpsc::TryRecvError::Disconnected) => self.last = TwitchState::Unknown,
+                Err(mpsc::TryRecvError::Empty) => return,
             }
+            self.rx = None;
+            self.next_poll = Instant::now() + self.interval;
         }
-        let now = Instant::now();
-        if now >= self.next_poll {
-            self.next_poll = now + Duration::from_secs(POLL_SECS);
+        // Only spawn with no poll in flight: a slow poll must never overlap
+        // a second request, and a reply landing before the interval is due
+        // must not start one immediately.
+        if self.rx.is_none() && Instant::now() >= self.next_poll {
             self.spawn();
+        }
+    }
+
+    /// Drain finished polls and keep the LIVE pulse animating.
+    pub fn drain(&mut self, ctx: &Context) {
+        if self.override_state.is_some() {
+            return;
+        }
+        self.tick();
+        if self.rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         if self.last == TwitchState::Live {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -461,24 +513,36 @@ mod tests {
     }
 
     #[test]
-    fn decapi_parses_offline_and_live() {
+    fn decapi_parses_offline_live_and_rejects_errors() {
         assert_eq!(parse_decapi("iciet is offline"), Some(TwitchState::Offline));
         assert_eq!(
             parse_decapi("iciet has been live for 2 hours"),
             Some(TwitchState::Live)
         );
+        // An uptime clock without the word "live" still counts as live.
+        assert_eq!(parse_decapi("iciet 1:23:45"), Some(TwitchState::Live));
         assert_eq!(parse_decapi(""), None);
         assert_eq!(parse_decapi("   \n "), None);
+        // Error or unrecognised bodies must never be guessed.
+        assert_eq!(parse_decapi("rate limit exceeded"), None);
+        assert_eq!(parse_decapi("429 Too Many Requests"), None);
+        assert_eq!(parse_decapi("channel not found"), None);
+        assert_eq!(parse_decapi("<html><body>oops</body></html>"), None);
     }
 
     #[test]
-    fn page_parses_only_meaningful_bodies() {
+    fn page_parses_only_explicit_live_markers() {
         assert_eq!(parse_page(""), None);
         assert_eq!(parse_page("<html></html>"), None);
         let live = "x".repeat(1024) + r#" data-a-target="live-badge""#;
         assert_eq!(parse_page(&live), Some(TwitchState::Live));
+        // A big unrecognised body (or a challenge page) stays Unknown:
+        // guessing Offline here was the old bug.
         let quiet = "x".repeat(2048);
-        assert_eq!(parse_page(&quiet), Some(TwitchState::Offline));
+        assert_eq!(parse_page(&quiet), None);
+        let challenge =
+            "cf-challenge".repeat(200) + r#"<title>Just a moment...</title>"# + &"y".repeat(1024);
+        assert_eq!(parse_page(&challenge), None);
     }
 
     #[test]
@@ -486,5 +550,73 @@ mod tests {
         let poller = TwitchPoller::new(Some(TwitchState::Offline));
         assert_eq!(poller.state(), TwitchState::Offline);
         assert!(poller.rx.is_none());
+    }
+
+    #[test]
+    fn startup_poll_runs_once_and_a_fast_reply_does_not_respawn() {
+        let poll = || TwitchState::Offline;
+        // Interval far in the future: the only possible spawn is the startup
+        // one, and the old bug respawned right after the first reply.
+        let mut poller = TwitchPoller::with_source(None, poll, Duration::from_secs(3600));
+        let start = Instant::now();
+        while poller.state() == TwitchState::Unknown && start.elapsed() < Duration::from_secs(2) {
+            poller.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(poller.state(), TwitchState::Offline);
+        for _ in 0..10 {
+            poller.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(poller.spawns, 1);
+    }
+
+    #[test]
+    fn slow_poll_blocks_overlap_and_cycle_restarts_on_reply() {
+        use std::sync::Mutex;
+        // The poll blocks until the test releases it, so the interval elapses
+        // while a poll is still in flight.
+        let (tx, rx) = mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let rx2 = Arc::clone(&rx);
+        let poll = move || {
+            if let Some(rx) = rx2.lock().unwrap().as_mut() {
+                let _ = rx.recv();
+            }
+            TwitchState::Live
+        };
+        let mut poller = TwitchPoller::with_source(None, poll, Duration::from_millis(20));
+        // Hammer ticks while the first poll is still in flight: the 20 ms
+        // interval goes due many times over, but no second poll may start.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(150) {
+            poller.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(poller.spawns, 1, "in-flight poll must block new spawns");
+        assert_eq!(poller.state(), TwitchState::Unknown);
+        // Let the first poll finish; the reply must not respawn immediately.
+        tx.send(()).unwrap();
+        let start = Instant::now();
+        while poller.state() == TwitchState::Unknown && start.elapsed() < Duration::from_secs(2) {
+            poller.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(poller.state(), TwitchState::Live);
+        for _ in 0..5 {
+            poller.tick();
+        }
+        assert_eq!(poller.spawns, 1, "reply must not respawn immediately");
+        // Once the interval is due, the next poll starts; `spawns` counts
+        // synchronously in spawn(), so no worker-thread race.
+        std::thread::sleep(Duration::from_millis(30));
+        let start = Instant::now();
+        while poller.spawns < 2 && start.elapsed() < Duration::from_secs(1) {
+            poller.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(poller.spawns, 2);
+        // Release the second poll so its worker is not left blocked.
+        let _ = tx.send(());
     }
 }

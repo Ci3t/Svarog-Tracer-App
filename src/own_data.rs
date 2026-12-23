@@ -3,8 +3,8 @@
 //! `pity.json` in the local app-data folder stores one manual 5★ pity
 //! state per `(game, pool)` — the pool is `character` or `weapon` (light
 //! cones count as weapons), not per banner id, so the value survives
-//! switching between banners of the same type. Only counters and one
-//! boolean are stored: no tokens, no paths, and no game files are ever
+//! switching between banners of the same type. Only the counter and its
+//! timestamp are stored: no tokens, no paths, and no game files are ever
 //! read (the log scanner and import-URL allowlist were removed on purpose:
 //! pity is typed by the user and nothing else).
 
@@ -50,9 +50,6 @@ pub struct PityState {
     /// Hard pity for the banner type (90 HSR/Genshin, 80 WuWa).
     #[serde(default = "default_hard_pity")]
     pub hard_pity_5: u32,
-    /// `Some(true)` when the user knows the next 5★ is the featured one.
-    #[serde(default)]
-    pub guaranteed_5: Option<bool>,
     /// Epoch seconds when saved; 0 means "never saved" (shows "not set").
     #[serde(default)]
     pub updated_at: u64,
@@ -74,7 +71,6 @@ impl Default for PityState {
         Self {
             pity_5: 0,
             hard_pity_5: 90,
-            guaranteed_5: None,
             updated_at: 0,
             source: "manual".to_string(),
         }
@@ -134,15 +130,6 @@ pub fn set_pity(game: Game, pool: &str, mut state: PityState) -> Result<(), Stri
 /// `"5★ 20/90"` — the only pity line the app shows (4★ tracking removed).
 pub fn pity_line(state: &PityState) -> String {
     format!("5★ {}/{}", state.pity_5, state.hard_pity_5)
-}
-
-/// Guarantee chips, e.g. `["5★ guaranteed"]`.
-pub fn guarantee_tags(state: &PityState) -> Vec<String> {
-    if state.guaranteed_5 == Some(true) {
-        vec!["5★ guaranteed".to_string()]
-    } else {
-        Vec::new()
-    }
 }
 
 /// Parse the manual pity field: a plain number in `0..=(hard - 1)`. The
@@ -291,37 +278,13 @@ mod tests {
         set_pity(Game::WuWa, "weapon", PityState { pity_5: 35, ..Default::default() }).unwrap();
         // A "restart" is just a fresh read from the file.
         let got = get_pity(Game::WuWa, "weapon").expect("stored state");
-        assert_eq!((got.pity_5, got.hard_pity_5, got.guaranteed_5), (35, 90, None));
+        assert_eq!((got.pity_5, got.hard_pity_5), (35, 90));
         assert!(got.updated_at > 0, "set_pity stamps updated_at");
         // Per-pool separation: the character pool of the same game is
         // untouched, and so is the same pool in another game.
         assert_eq!(get_pity(Game::WuWa, "character"), None);
         assert_eq!(get_pity(Game::Hsr, "weapon"), None);
         assert_eq!(pity_key(Game::WuWa, "weapon"), "wuwa:weapon");
-    }
-
-    #[test]
-    fn guarantee_checkbox_roundtrip() {
-        use_test_dir("pity-guarantee");
-        set_pity(
-            Game::Hsr,
-            "character",
-            PityState { pity_5: 10, guaranteed_5: Some(true), ..Default::default() },
-        )
-        .unwrap();
-        let got = get_pity(Game::Hsr, "character").unwrap();
-        assert_eq!(guarantee_tags(&got), vec!["5★ guaranteed"]);
-        assert_eq!(pity_line(&got), "5★ 10/90");
-        // Unchecking and saving clears the badge and keeps the counter.
-        set_pity(
-            Game::Hsr,
-            "character",
-            PityState { pity_5: 12, guaranteed_5: Some(false), ..Default::default() },
-        )
-        .unwrap();
-        let got = get_pity(Game::Hsr, "character").unwrap();
-        assert!(guarantee_tags(&got).is_empty());
-        assert_eq!(got.pity_5, 12);
     }
 
     #[test]
