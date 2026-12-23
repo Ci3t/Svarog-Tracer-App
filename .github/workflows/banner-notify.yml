@@ -69,6 +69,7 @@ jobs:
         if: always()
         shell: bash
         run: |
+          echo "::notice banner-notify step finished"
           if [ -f bot-out.txt ]; then
             grep -v '^[[:space:]]*$' bot-out.txt \
               | sed -e 's/%/%25/g' -e 's/|/||/g' -e 's/^/::notice /' || true
@@ -98,14 +99,16 @@ jobs:
           # leftover worktree. Any failure aborts before anything is committed.
           git fetch origin bot-state 2>/dev/null || \
             echo "warning: could not fetch bot-state; falling back to local ref"
-          if git rev-parse --verify --quiet origin/bot-state >/dev/null; then
-            base=origin/bot-state
-          else
-            base=$(git mktree </dev/null)
-          fi
           root=$(mktemp -d)
           wt="$root/wt"
-          git worktree add --detach "$wt" "$base"
+          if git rev-parse --verify --quiet origin/bot-state >/dev/null; then
+            git worktree add --detach "$wt" origin/bot-state
+          else
+            # First run: no bot-state on the remote yet. An empty tree is not
+            # a valid worktree reference ("is a tree, not a commit"), so start
+            # an unborn orphan branch and let the commit below root it.
+            git worktree add --orphan -b bot-state "$wt"
+          fi
           cp seen.json "$wt/seen.json"
           cd "$wt"
           if [ -n "$(git status --porcelain -- seen.json)" ]; then
