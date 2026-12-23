@@ -134,6 +134,21 @@ fn push_unique(list: &mut Vec<String>, id: &str) {
     }
 }
 
+/// Channel-ID secret hygiene: paste accidents (trailing newline, spaces)
+/// turn into a malformed URL and a mystery HTTP 400 from Discord. Trim,
+/// then require a plain numeric snowflake; anything else is a readable
+/// configuration error, never a request.
+pub fn validate_channel(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("DISCORD_CHANNEL_ID is empty".to_string());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err("DISCORD_CHANNEL_ID is not a numeric channel id".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Digits of a `DISCORD_MENTION` secret (user or role ID), with or without
 /// the `<@…>` wrapper. `None` when the secret is absent or empty.
 pub fn mention_digits(secret: Option<&str>) -> Option<String> {
@@ -469,6 +484,26 @@ mod tests {
         assert_eq!(mention_text(Some("abc")), None);
         assert_eq!(mention_text(None), None);
         assert_eq!(mention_digits(Some("<@456!>")).as_deref(), Some("456"));
+    }
+
+    #[test]
+    fn channel_validation_trims_paste_accidents_and_rejects_junk() {
+        // Trailing newline from a pasted secret must not reach the URL.
+        assert_eq!(
+            validate_channel(" 123456789012345678\n").ok().as_deref(),
+            Some("123456789012345678")
+        );
+        assert_eq!(validate_channel("456\t\r\n").ok().as_deref(), Some("456"));
+        assert_eq!(validate_channel("").err().as_deref(), Some("DISCORD_CHANNEL_ID is empty"));
+        assert_eq!(validate_channel("   \n ").err().as_deref(), Some("DISCORD_CHANNEL_ID is empty"));
+        assert_eq!(
+            validate_channel("#my-channel").err().as_deref(),
+            Some("DISCORD_CHANNEL_ID is not a numeric channel id")
+        );
+        assert_eq!(
+            validate_channel("123 456").err().as_deref(),
+            Some("DISCORD_CHANNEL_ID is not a numeric channel id")
+        );
     }
 
     /// Banner lines drop tidy type labels (never a guessed name) and keep

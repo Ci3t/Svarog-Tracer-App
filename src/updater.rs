@@ -57,10 +57,10 @@ pub fn current_version() -> Version {
 /// `SVAROG_UPDATE_MOCK_API` point the checker at a local mock server.
 pub fn latest_api_url() -> String {
     #[cfg(feature = "mock-updater")]
-    if let Ok(url) = std::env::var("SVAROG_UPDATE_MOCK_API") {
-        if !url.is_empty() {
-            return url;
-        }
+    if let Ok(url) = std::env::var("SVAROG_UPDATE_MOCK_API")
+        && !url.is_empty()
+    {
+        return url;
     }
     format!("https://api.github.com/repos/{REPO}/releases/latest")
 }

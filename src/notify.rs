@@ -114,8 +114,15 @@ fn run(state_path: &std::path::Path, dry_run: bool) -> Result<notifybot::RunRepo
 fn discord_post(content: &str) -> Result<(), SendFail> {
     let channel = std::env::var("DISCORD_CHANNEL_ID")
         .map_err(|_| SendFail::Other("DISCORD_CHANNEL_ID is not set".to_string()))?;
-    let token =
-        std::env::var("DISCORD_BOT_TOKEN").map_err(|_| SendFail::Other("DISCORD_BOT_TOKEN is not set".to_string()))?;
+    // Pasted secrets keep trailing newlines; an untrimmed id turns the URL
+    // into a malformed request and Discord answers a bare 400.
+    let channel = notifybot::validate_channel(&channel).map_err(SendFail::Other)?;
+    let token = std::env::var("DISCORD_BOT_TOKEN")
+        .map_err(|_| SendFail::Other("DISCORD_BOT_TOKEN is not set".to_string()))?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(SendFail::Other("DISCORD_BOT_TOKEN is empty".to_string()));
+    }
     let users: Vec<String> = notifybot::mention_digits(std::env::var("DISCORD_MENTION").ok().as_deref())
         .map(|digits| vec![digits])
         .unwrap_or_default();
@@ -124,14 +131,35 @@ fn discord_post(content: &str) -> Result<(), SendFail> {
         "allowed_mentions": { "parse": ["users"], "users": users },
     });
     let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
-    // send_json sets Content-Type itself.
-    let response = ureq::post(&url)
+    // Keep 4xx/5xx as Ok responses so Discord's own rejection body
+    // ("Invalid Form Body" plus the field path) reaches the run log instead
+    // of a bare status code. send_json sets Content-Type itself.
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder().http_status_as_error(false).build(),
+    );
+    let response = agent
+        .post(&url)
         .header("Authorization", format!("Bot {token}"))
         .send_json(body);
     match response {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::StatusCode(code)) if code == 401 || code == 403 => {
-            Err(SendFail::Discord(code))
+        Ok(res) => {
+            let code = res.status().as_u16();
+            if (200..300).contains(&code) {
+                return Ok(());
+            }
+            if code == 401 || code == 403 {
+                return Err(SendFail::Discord(code));
+            }
+            // The body is Discord's error JSON; it never echoes the token.
+            let detail = res
+                .into_body()
+                .read_to_string()
+                .map(|mut text| {
+                    text.retain(|c| !c.is_control());
+                    text.chars().take(240).collect::<String>()
+                })
+                .unwrap_or_default();
+            Err(SendFail::Other(format!("http {code}: {detail}")))
         }
         Err(other) => Err(SendFail::Other(other.to_string())),
     }
