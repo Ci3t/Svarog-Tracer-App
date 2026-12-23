@@ -58,7 +58,21 @@ jobs:
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_MENTION: ${{ secrets.DISCORD_MENTION }}
-        run: ./target/release/svarog-notify.exe --state seen.json
+        shell: bash
+        run: |
+          set -o pipefail
+          ./target/release/svarog-notify.exe --state seen.json 2>&1 | tee bot-out.txt
+
+      # Job logs are not always readable via the API; annotations are. Every
+      # bot line becomes a ::notice so runs stay debuggable from outside.
+      - name: Surface bot output as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bot-out.txt ]; then
+            grep -v '^[[:space:]]*$' bot-out.txt \
+              | sed -e 's/%/%25/g' -e 's/|/||/g' -e 's/^/::notice /' || true
+          fi
 
       # Runs even when the bot step failed: the bot persists failure streaks
       # before exiting, and a missing/unchanged file simply publishes nothing.
@@ -101,7 +115,10 @@ jobs:
           else
             echo "state unchanged; nothing to commit"
           fi
-          git push origin HEAD:refs/heads/bot-state || {
-            echo "push to bot-state failed"; exit 1; }
+          if ! git push origin HEAD:refs/heads/bot-state 2>push-err.txt; then
+            echo "::error::push to bot-state failed"
+            sed -e 's/%/%25/g' -e 's/|/||/g' -e 's/^/::error:: /' push-err.txt || true
+            exit 1
+          fi
           cd - >/dev/null
           git worktree remove --force "$wt" || true
