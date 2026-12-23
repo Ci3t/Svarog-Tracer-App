@@ -88,6 +88,12 @@ pub struct UpdateState {
     auto_started: bool,
 }
 
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UpdateState {
     pub fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();

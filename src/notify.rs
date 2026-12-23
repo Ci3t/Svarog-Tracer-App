@@ -1,0 +1,138 @@
+//! `svarog-notify`: the Discord new-banner notifier (cargo feature `notify`).
+//! CI-only binary: no UI, no images, no stats, no tokens in the repo. Reads
+//! `DISCORD_CHANNEL_ID`, `DISCORD_BOT_TOKEN` and `DISCORD_MENTION` from the
+//! environment (GitHub secrets in CI), posts at most one message per run and
+//! keeps its dedup state in `seen.json` on the `bot-state` branch.
+//!
+//! Usage: `svarog-notify --state <path> [--dry-run]`
+
+use std::time::{Duration, Instant};
+
+use svarog_tracer::discovery::CheckDeps;
+use svarog_tracer::fetch;
+use svarog_tracer::model::Game;
+use svarog_tracer::notifybot::{self, BotState, Fatal, SendFail};
+use svarog_tracer::source;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut state_path = std::path::PathBuf::from("seen.json");
+    let mut dry_run = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => state_path = std::path::PathBuf::from(value),
+                    None => {
+                        eprintln!("--state needs a path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--dry-run" => dry_run = true,
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    match run(&state_path, dry_run) {
+        Ok(report) => {
+            if report.first_run {
+                println!(
+                    "first run: baselined {:?}",
+                    report.baselined.iter().map(|(g, n)| (g.as_str(), *n)).collect::<Vec<_>>()
+                );
+            }
+            for (game, id) in &report.announced {
+                println!("announced {} #{id}", game.as_str());
+            }
+            for (game, reason) in &report.failing {
+                eprintln!("{} check failed: {reason}", game.as_str());
+            }
+            if report.announced.is_empty() && report.failing.is_empty() {
+                println!("no new banners");
+            }
+        }
+        Err(Fatal::Discord(SendFail::Discord(code))) => {
+            eprintln!("discord rejected the message (HTTP {code}); nothing was marked seen");
+            std::process::exit(1);
+        }
+        Err(Fatal::Discord(SendFail::Other(why))) => {
+            eprintln!("discord send failed: {why}; nothing was marked seen");
+            std::process::exit(1);
+        }
+        Err(Fatal::State(why)) => {
+            eprintln!("state error: {why}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run(state_path: &std::path::Path, dry_run: bool) -> Result<notifybot::RunReport, Fatal> {
+    // One production dependency set: real HTTP, real parsers, real 1 s probe
+    // spacing, image verification stubbed (the bot never shows images) and a
+    // hard overall budget so a slow site cannot hang the CI job.
+    let fetch_fn = |url: &str| fetch::get(url);
+    let parse_fn = |game: Game, id: &str, raw: &str| source::parse(game, id, raw);
+    let wait_fn = |delay: Duration| std::thread::sleep(delay);
+    let verify_fn = |_url: &str| Ok(());
+    let deps = CheckDeps {
+        fetch: &fetch_fn,
+        parse: &parse_fn,
+        wait: &wait_fn,
+        verify: &verify_fn,
+        no_manifest: true,
+        deadline: Instant::now() + Duration::from_secs(180),
+    };
+
+    let state = BotState::load(state_path);
+    let mention = std::env::var("DISCORD_MENTION").ok();
+
+    let mut sender: &mut dyn FnMut(&str) -> Result<(), SendFail> = if dry_run {
+        &mut |msg: &str| {
+            println!("--- would post ---\n{msg}\n------------------");
+            Ok(())
+        }
+    } else {
+        &mut discord_post
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    notifybot::run(state.as_ref(), state_path, &deps, &mut sender, mention.as_deref(), now)
+}
+
+/// POST one message to the configured channel. The token never leaves this
+/// function: no logging, no state, no error text carrying it.
+fn discord_post(content: &str) -> Result<(), SendFail> {
+    let channel = std::env::var("DISCORD_CHANNEL_ID")
+        .map_err(|_| SendFail::Other("DISCORD_CHANNEL_ID is not set".to_string()))?;
+    let token =
+        std::env::var("DISCORD_BOT_TOKEN").map_err(|_| SendFail::Other("DISCORD_BOT_TOKEN is not set".to_string()))?;
+    let users: Vec<String> = notifybot::mention_digits(std::env::var("DISCORD_MENTION").ok().as_deref())
+        .map(|digits| vec![digits])
+        .unwrap_or_default();
+    let body = serde_json::json!({
+        "content": content,
+        "allowed_mentions": { "parse": ["users"], "users": users },
+    });
+    let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
+    // send_json sets Content-Type itself.
+    let response = ureq::post(&url)
+        .header("Authorization", format!("Bot {token}"))
+        .send_json(body);
+    match response {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::StatusCode(code)) if code == 401 || code == 403 => {
+            Err(SendFail::Discord(code))
+        }
+        Err(other) => Err(SendFail::Other(other.to_string())),
+    }
+}

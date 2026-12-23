@@ -17,7 +17,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Tests
-        run: cargo test
+      - name: Tests (incl. notify feature)
+        run: cargo test --features notify
       - name: Clippy
         run: cargo clippy --all-targets
+      - name: Clippy (notify feature)
+        run: cargo clippy --features notify --all-targets

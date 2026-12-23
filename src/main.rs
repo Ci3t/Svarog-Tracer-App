@@ -1,27 +1,12 @@
 // Prevent a console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod banners;
-mod cache;
-mod chart;
-mod codes;
-mod config;
-mod discovery;
-mod fetch;
-mod footer;
-mod format;
-mod image_source;
-mod model;
-mod own_data;
-mod pool;
-mod settings;
-mod source;
-mod strategy;
-mod theme;
-mod trace;
-mod tools;
-mod updater;
+// Modules live in the library crate (`src/lib.rs`) so the `svarog-notify`
+// bot binary shares one discovery/maths code path. Re-exported here at the
+// crate root so every existing `crate::x` path keeps working unchanged.
+use svarog_tracer::{
+    app, cache, discovery, fetch, footer, format, model, source, tools, updater,
+};
 
 /// `--screenshot <hsr|genshin|wuwa> <banner-id> [out.png] [WxH]` (task 6):
 /// load from cache, render one frame, save a PNG, exit. Anything else is

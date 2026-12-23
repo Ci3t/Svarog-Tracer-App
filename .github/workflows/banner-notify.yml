@@ -1,0 +1,100 @@
+name: Banner notify
+
+# Discord new-banner notifier. Runs twice a day at 06:07 and 13:07
+# Asia/Jerusalem plus manual dispatch. GitHub cron is UTC-only, so the job
+# itself skips the UTC slot that does not match Jerusalem local time
+# (Israel: UTC+2 winter IST, UTC+3 summer IDT; the DST switch weeks can be
+# off by one hour, which is harmless for a banner check).
+on:
+  schedule:
+    - cron: "7 3 * * *"   # 06:07 IDT (summer)
+    - cron: "7 4 * * *"   # 06:07 IST (winter)
+    - cron: "7 10 * * *"  # 13:07 IDT
+    - cron: "7 11 * * *"  # 13:07 IST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: banner-notify
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  notify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the Jerusalem slot
+        id: slot
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          hour=$(date -u +%-H)
+          month=$(date -u +%-m)
+          # IDT (UTC+3) roughly late March to late October; IST (UTC+2) else.
+          if [ "$month" -ge 4 ] && [ "$month" -le 10 ]; then dst=3; else dst=2; fi
+          local=$(( (hour + dst) % 24 ))
+          if [ "$local" -eq 6 ] || [ "$local" -eq 13 ]; then
+            echo "slot UTC $hour = Jerusalem $local:07: run"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "slot UTC $hour = Jerusalem $local:07: skip"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.slot.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.slot.outputs.run == 'true'
+
+      - name: Build bot
+        if: steps.slot.outputs.run == 'true'
+        run: cargo build --release --features notify
+
+      - name: Restore state from bot-state branch
+        if: steps.slot.outputs.run == 'true'
+        shell: bash
+        run: |
+          git fetch origin bot-state || true
+          if git cat-file -e origin/bot-state:seen.json 2>/dev/null; then
+            git show origin/bot-state:seen.json > seen.json
+            echo "restored seen.json"
+          else
+            echo "no state yet: first run will baseline without sending"
+          fi
+
+      - name: Run bot
+        if: steps.slot.outputs.run == 'true'
+        env:
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_MENTION: ${{ secrets.DISCORD_MENTION }}
+        run: ./target/release/svarog-notify.exe --state seen.json
+
+      - name: Push state to bot-state branch
+        if: always() && steps.slot.outputs.run == 'true'
+        shell: bash
+        run: |
+          if [ ! -f seen.json ]; then echo "no state to push"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
+            git fetch origin bot-state:bot-state
+            git checkout bot-state
+          else
+            git checkout --orphan bot-state
+            git rm -r --cached -q .
+          fi
+          git add seen.json
+          git commit -m "bot state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push origin bot-state
